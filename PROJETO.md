@@ -301,3 +301,12 @@ feito, por quê, e como foi testado.
 - Logout recarrega a página (nenhum dado privado fica na memória). Falha de login NÃO usa
   `raise exception` no SQL (desfaria o registro da tentativa); devolve `{erro:...}`.
 - O app nunca cria a senha de admin sozinho (isso já sobrescreveu a senha real uma vez).
+
+## Vários campeonatos (supabase/migracao_campeonatos.sql)
+
+- `jim_sync`/`jim_privado`/`jim_sessoes` têm a coluna `campeonato` (chave = campeonato + id). O app lê
+  `CAMPEONATO` de `?c=` (padrão `jim2026`), filtra o pull por ele e envia o campo em toda linha.
+- Imagens do Storage de campeonatos diferentes do padrão levam o prefixo `<slug>__` (`syncChaveImagem`).
+- Credenciais por campeonato em `jim_privado` (`config:adminAuth/adminTotp`); superadmin = campeonato `_super`.
+- RPCs `super_*` (criar, clonar estrutura, arquivar, abrir como admin, redefinir senha); UI em `renderCampeonatosModal`.
+- Sessão guardada em sessionStorage com chave por campeonato; `sessao_info` precisa devolver o mesmo campeonato.

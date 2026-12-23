@@ -222,6 +222,7 @@
       <button id="btnImagensPendentes" style="display:none;" title="Fotos/logos que falharam ao enviar para a nuvem -- clique para ver quais e reenviar">⚠ Imagens não sincronizadas</button>
       <button class="primary" id="btnSave">💾 Salvar</button>
       <button id="btnSolicitarPrivacidade" title="Solicitar acesso, correção ou exclusão dos seus dados, nos termos da LGPD" style="background:none; border:none; color:var(--muted); text-decoration:underline; cursor:pointer; font-size:12px; padding:4px 6px;">🔒 Privacidade / meus dados</button>
+      <button id="btnCampeonatos" title="Trocar de campeonato">🏆 Campeonatos</button>
       <button id="btnAdmin">🔒 Login Administrador</button>
       <div class="dropdown-wrap" id="moreOptionsWrap">
         <button id="btnMoreOptions">⋯ Mais opções</button>
@@ -408,6 +409,14 @@
     <div id="lancamentoJogadorHeader" style="margin-bottom:6px;"></div>
     <p class="hint">Toque na ocorrência que aconteceu com este atleta. Pode marcar mais de uma sem fechar — o número entre parênteses mostra quantas vezes já foi lançada.</p>
     <div id="lancamentoJogadorBody"></div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="campeonatosModal">
+  <div class="modal-box" style="max-width:640px;">
+    <button class="modal-close" id="closeCampeonatosModal">&times;</button>
+    <h2 style="color:var(--navy); margin-top:0;">🏆 Campeonatos</h2>
+    <div id="campeonatosModalBody"></div>
   </div>
 </div>
 
@@ -2275,7 +2284,7 @@ async function verificarCodigoBackupTotp(codigoDigitado){
 async function verificarSenhaAdmin(senhaDigitada){
   if(!senhaDigitada || !privToken || privPapel!=='admin') return false;
   try{
-    const info = await rpc('admin_info');
+    const info = await rpc('admin_info', {p_campeonato: CAMPEONATO});
     if(!info) return false;
     const k = await calcularVerificador(senhaDigitada, info);
     return (await rpc('admin_conferir', {p_token: privToken, p_k: k})) === true;
@@ -2428,6 +2437,14 @@ const SUPABASE_URL = 'https://iotvvngpabasjfkegorx.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlvdHZ2bmdwYWJhc2pma2Vnb3J4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODU4NDI5MzEsImV4cCI6MjEwMTQxODkzMX0.9JF0iKCwOPMRMUYwb8QJFPkwIt8gFzA13Q-_DixktaA';
 const SYNC_STORAGE_BUCKET = 'jim2026-imagens';
 const SYNC_TABLE = 'jim_sync';
+/* Vários campeonatos independentes: o endereço escolhe (?c=slug); sem parâmetro abre o
+   campeonato padrão (o JIM 2026 original). Toda linha sincronizada, sessão e imagem pertence a um campeonato. */
+const CAMPEONATO_PADRAO = 'jim2026';
+const CAMPEONATO = (()=>{
+  try{ const c = new URLSearchParams(location.search).get('c'); if(c && /^[a-z0-9][a-z0-9-]{1,40}$/.test(c)) return c; }catch(e){}
+  return CAMPEONATO_PADRAO;
+})();
+function syncChaveImagem(ref){ return CAMPEONATO===CAMPEONATO_PADRAO ? ref : CAMPEONATO+'__'+ref; } // imagens de campeonatos diferentes nunca se misturam no Storage
 const SYNC_INTERVAL_MS = 20000;
 const SYNC_TIMEOUT_MS = 10000; // nunca deixa uma requisição travada segurar o ciclo de sync
 
@@ -2495,7 +2512,7 @@ async function syncRequisicao(metodo, caminho, corpo, cabecalhosExtra, corpoCru)
 let privToken = null;      // token de sessão devolvido pelo servidor (admin ou equipe)
 let privPapel = null;      // 'admin' | 'equipe' | null (visitante)
 let privTeamId = null;
-const PRIV_SESSION_KEY = 'jim2026-priv-session';
+const PRIV_SESSION_KEY = 'jim2026-priv-session:' + CAMPEONATO;
 let syncPrivCursor = {ts:null, id:null};
 // Dados de saúde/códigos que chegam por canal privado antes do registro público do mesmo
 // inscrito/equipe existir em STATE (a ordem de chegada entre as duas fontes não é garantida)
@@ -2558,7 +2575,7 @@ async function privRestaurarSessao(){
   try{
     const s = JSON.parse(bruto);
     const info = await rpc('sessao_info', {p_token: s.token});
-    if(info && info.papel){
+    if(info && info.papel && info.campeonato===CAMPEONATO){
       privToken = s.token; privPapel = info.papel; privTeamId = info.team_id || null;
       if(privPapel==='admin') isAdmin = true;
       else accessoEquipeId = privTeamId;
@@ -3053,11 +3070,11 @@ async function syncEnviarLote(linhas){
   if(!linhas.length) return;
   const privadas = linhas.filter(l=> syncEhPrivada(l.tabela, l.registro_id));
   const publicas = linhas.filter(l=> !syncEhPrivada(l.tabela, l.registro_id));
-  if(publicas.length) await syncRequisicao('POST', `/rest/v1/${SYNC_TABLE}`, publicas, { 'Prefer': 'resolution=merge-duplicates,return=minimal' });
+  if(publicas.length) await syncRequisicao('POST', `/rest/v1/${SYNC_TABLE}`, publicas.map(l=>({...l, campeonato: CAMPEONATO})), { 'Prefer': 'resolution=merge-duplicates,return=minimal' });
   const permitidas = privadas.filter(l=> syncPrivPermite(l.tabela, l.registro_id));
   for(let i=0; i<permitidas.length; i+=200){
     const lote = permitidas.slice(i, i+200).map(l=>({tabela:l.tabela, registro_id:l.registro_id, dados:l.dados, deletado:!!l.deletado, dispositivo:l.dispositivo}));
-    await rpc('privado_push', {p_token: privToken, p_linhas: lote});
+    await rpc('privado_push', {p_token: privToken, p_linhas: lote, p_campeonato: CAMPEONATO});
   }
 }
 /* Deleções de jogo/check-in/evento são raras (desfazer um lançamento) e precisam do
@@ -3106,7 +3123,7 @@ async function syncPuxarNovidades(){
   syncImagensPendentesDePull = [];
   for(let pagina=0; pagina<200; pagina++){
     const linhas = await syncRequisicao('GET',
-      `/rest/v1/${SYNC_TABLE}?${filtro}&order=atualizado_em.asc,id.asc&limit=${SYNC_PAGINA_LINHAS}`);
+      `/rest/v1/${SYNC_TABLE}?campeonato=eq.${encodeURIComponent(CAMPEONATO)}&${filtro}&order=atualizado_em.asc,id.asc&limit=${SYNC_PAGINA_LINHAS}`);
     if(!linhas || !linhas.length) break;
     linhas.forEach(linha=>{
       if(linha.atualizado_em > maiorTimestamp) maiorTimestamp = linha.atualizado_em;
@@ -3146,7 +3163,7 @@ async function syncPuxarPrivado(){
 /* ===================== IMAGENS (fotos e logos) via Supabase Storage =====================
    Guardadas como arquivo de verdade (não texto) no Supabase Storage — é a ÚNICA cópia
    que existe; qualquer visitante busca de lá (ver ARMAZENAMENTO DE IMAGENS, acima). */
-function syncStorageUrl(ref){ return `${SUPABASE_URL}/storage/v1/object/public/${SYNC_STORAGE_BUCKET}/${encodeURIComponent(ref)}.png`; }
+function syncStorageUrl(ref){ return `${SUPABASE_URL}/storage/v1/object/public/${SYNC_STORAGE_BUCKET}/${encodeURIComponent(syncChaveImagem(ref))}.png`; }
 /* Referências de imagem cujo ENVIO ainda não foi confirmado com sucesso (rede instável,
    Storage fora do ar) — diferente do texto/referência em si (que já sincroniza com retry
    automático, ver correção em syncEnviarPendentes()), o upload da imagem de verdade
@@ -3248,7 +3265,7 @@ async function syncEnviarImagem(ref, dataUrl){
   if(!dataUrl) return true; // nada a enviar — considera concluído
   try{
     const blob = await (await fetch(dataUrl)).blob();
-    await syncRequisicao('POST', `/storage/v1/object/${SYNC_STORAGE_BUCKET}/${encodeURIComponent(ref)}.png`, blob,
+    await syncRequisicao('POST', `/storage/v1/object/${SYNC_STORAGE_BUCKET}/${encodeURIComponent(syncChaveImagem(ref))}.png`, blob,
       { 'Content-Type':'image/png', 'x-upsert':'true' }, true);
     return true;
   }catch(e){
@@ -3541,7 +3558,7 @@ async function attemptLogin(){
   if(!val) return;
   document.getElementById('loginError').style.display = 'none';
   let info;
-  try{ info = await rpc('admin_info'); }catch(e){ mostrarErroLogin('loginError', e); return; }
+  try{ info = await rpc('admin_info', {p_campeonato: CAMPEONATO}); }catch(e){ mostrarErroLogin('loginError', e); return; }
   if(!info){
     const el = document.getElementById('loginError');
     el.textContent = 'A senha de administrador ainda não está configurada no servidor (falta rodar o script SQL de migração).';
@@ -3561,7 +3578,7 @@ async function attemptLogin(){
     return;
   }
   try{
-    const sessao = await rpcLogin('admin_login', {p_k: k});
+    const sessao = await rpcLogin('admin_login', {p_k: k, p_campeonato: CAMPEONATO});
     await concluirLoginAdmin(sessao, val, info);
   }catch(e){ mostrarErroLogin('loginError', e); }
 }
@@ -3580,7 +3597,7 @@ async function attemptLoginTotp(){
     backups = norm ? await Promise.all((info.backup||[]).map(b=> calcularVerificador(norm, b))) : [];
   }
   try{
-    const sessao = await rpcLogin('admin_login', {p_k: k, p_totp: totp, p_backup: backups});
+    const sessao = await rpcLogin('admin_login', {p_k: k, p_totp: totp, p_backup: backups, p_campeonato: CAMPEONATO});
     _loginSenhaConfirmadaAguardandoTotp = null; _loginVerificadorPendente = null; _loginInfoPendente = null;
     await concluirLoginAdmin(sessao, senha, info);
   }catch(e){ mostrarErroLogin('loginTotpError', e); }
@@ -3594,9 +3611,9 @@ async function attemptLoginCodigoEquipe(){
   if(!val) return;
   document.getElementById('loginCodigoEquipeError').style.display = 'none';
   try{
-    const lista = (await rpc('equipes_auth_info')) || [];
+    const lista = (await rpc('equipes_auth_info', {p_campeonato: CAMPEONATO})) || [];
     const candidatos = await Promise.all(lista.map(async t=>({team_id: t.id, k: await calcularVerificador(val, t)})));
-    const sessao = await rpcLogin('equipe_login', {p_candidatos: candidatos});
+    const sessao = await rpcLogin('equipe_login', {p_candidatos: candidatos, p_campeonato: CAMPEONATO});
     privSalvarSessao(sessao, true);
     accessoEquipeId = sessao.team_id;
     closeLoginModal();
@@ -3626,6 +3643,135 @@ function updateAdminButton(){
   btn.textContent = isAdmin ? '🔓 Sair (Admin)' : '🔒 Login Administrador';
 }
 function adminDisabled(){ return isAdmin ? '' : 'disabled'; }
+
+/* ===================== CAMPEONATOS E SUPERADMINISTRADOR ===================== */
+let superToken = null; // só em memória: recarregar a página exige entrar de novo
+const _campEsc = (t)=> String(t==null?'':t).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function _campUrl(slug){ return slug===CAMPEONATO_PADRAO ? './' : '?c='+encodeURIComponent(slug); }
+async function abrirCampeonatosModal(){
+  document.getElementById('campeonatosModal').classList.add('open');
+  await renderCampeonatosModal();
+}
+async function renderCampeonatosModal(msg){
+  const body = document.getElementById('campeonatosModalBody');
+  let publicos = [];
+  try{ publicos = (await rpc('campeonatos_listar')) || []; }catch(e){ body.innerHTML = '<p class="hint">Não foi possível carregar a lista agora (sem internet?).</p>'; return; }
+  let html = msg ? `<p class="hint" style="color:var(--crimson);">${_campEsc(msg)}</p>` : '';
+  html += '<div style="display:flex; flex-direction:column; gap:6px; margin-bottom:14px;">' + publicos.map(c=>
+    `<a href="${_campUrl(c.slug)}" class="btn ${c.slug===CAMPEONATO?'':'secondary'}" style="text-decoration:none; text-align:left;">${_campEsc(c.nome)}${c.status==='arquivado'?' <span class="hint">(arquivado)</span>':''}${c.slug===CAMPEONATO?' ✓':''}</a>`).join('') + '</div>';
+  if(!superToken){
+    html += `<details><summary class="hint" style="cursor:pointer;">Superadministrador</summary>
+      <div class="field" style="margin:10px 0;"><label class="f-label">Senha do superadministrador</label><input type="password" id="superSenha" style="width:100%;"></div>
+      <div class="field" style="margin-bottom:10px;"><label class="f-label">Código de 6 dígitos (só se o 2FA do superadministrador estiver ativo)</label><input type="text" id="superTotp" maxlength="6" inputmode="numeric" style="width:100%;"></div>
+      <button class="btn" id="superEntrarBtn">Entrar</button></details>`;
+    body.innerHTML = html;
+    document.getElementById('superEntrarBtn').addEventListener('click', superEntrar);
+    return;
+  }
+  let todos = [];
+  try{ todos = (await rpc('super_listar', {p_token: superToken})) || []; }
+  catch(e){ superToken = null; return renderCampeonatosModal('Sessão de superadministrador expirou. Entre de novo.'); }
+  html += '<h3 style="color:var(--navy); margin:6px 0;">Gerenciar (superadministrador)</h3>';
+  html += '<table><thead><tr><th>Campeonato</th><th>Endereço</th><th>Situação</th><th></th></tr></thead><tbody>' + todos.map(c=>
+    `<tr data-slug="${_campEsc(c.slug)}"><td>${_campEsc(c.nome)}</td><td class="mono">${c.slug==='jim2026'?'(padrão)':'?c='+_campEsc(c.slug)}</td>
+     <td>${c.status==='arquivado'?'📦 arquivado':'ativo'} · ${c.publico?'público':'oculto'}</td>
+     <td style="white-space:nowrap;">
+       <button class="btn small superAbrir">Abrir como admin</button>
+       <button class="btn secondary small superPublico">${c.publico?'Ocultar':'Publicar'}</button>
+       <button class="btn secondary small superArquivar">${c.status==='arquivado'?'Reativar':'Arquivar'}</button>
+       <button class="btn secondary small superSenha">Redefinir senha</button></td></tr>`).join('') + '</tbody></table>';
+  html += `<div id="superAcao" style="margin-top:12px;"></div>
+    <div class="row" style="margin-top:12px;"><button class="btn" id="superNovoBtn">➕ Novo campeonato</button>
+      <button class="btn secondary" id="superMinhaSenhaBtn">Trocar minha senha</button>
+      <button class="btn secondary" id="superSairBtn">Sair do superadmin</button></div>`;
+  body.innerHTML = html;
+  const porSlug = (btn)=> btn.closest('tr').dataset.slug;
+  body.querySelectorAll('.superAbrir').forEach(b=> b.addEventListener('click', async ()=>{
+    const slug = porSlug(b);
+    try{
+      const sessao = await rpc('super_entrar', {p_token: superToken, p_slug: slug});
+      sessionStorage.setItem('jim2026-priv-session:'+slug, JSON.stringify({token:sessao.token, papel:'admin', team_id:null}));
+      location.href = _campUrl(slug);
+    }catch(e){ renderCampeonatosModal('Não foi possível abrir: '+erroDoServidor(e)); }
+  }));
+  const atualizar = async (slug, args, texto)=>{ try{ await rpc('super_atualizar', {p_token: superToken, p_slug: slug, ...args}); await renderCampeonatosModal(texto); }catch(e){ renderCampeonatosModal('Erro: '+erroDoServidor(e)); } };
+  body.querySelectorAll('.superPublico').forEach(b=> b.addEventListener('click', ()=>{ const c = todos.find(x=>x.slug===porSlug(b)); atualizar(c.slug, {p_publico: !c.publico}); }));
+  body.querySelectorAll('.superArquivar').forEach(b=> b.addEventListener('click', ()=>{ const c = todos.find(x=>x.slug===porSlug(b)); atualizar(c.slug, {p_status: c.status==='arquivado'?'ativo':'arquivado'}); }));
+  body.querySelectorAll('.superSenha').forEach(b=> b.addEventListener('click', ()=>{
+    const slug = porSlug(b);
+    document.getElementById('superAcao').innerHTML = `<div class="card"><b>Redefinir a senha de admin de “${_campEsc(slug)}”</b>
+      <div class="field" style="margin:8px 0;"><label class="f-label">Nova senha</label><input type="password" id="superNovaSenhaAdmin" style="width:100%;"></div>
+      <label class="hint"><input type="checkbox" id="superLimparTotp"> também desligar o 2FA desse campeonato</label>
+      <div class="modal-actions"><button class="btn" id="superSenhaOk">Redefinir</button></div></div>`;
+    document.getElementById('superSenhaOk').addEventListener('click', async ()=>{
+      const nova = document.getElementById('superNovaSenhaAdmin').value;
+      if(nova.length < 8) return renderCampeonatosModal('A senha precisa ter pelo menos 8 caracteres.');
+      const h = await gerarHashSegredo(nova);
+      try{ await rpc('super_definir_admin', {p_token: superToken, p_slug: slug, p_salt: h.salt, p_algo: h.algo, p_iter: h.iter, p_hash: h.hash, p_limpar_totp: document.getElementById('superLimparTotp').checked}); renderCampeonatosModal('Senha redefinida. Sessões abertas desse campeonato foram encerradas.'); }
+      catch(e){ renderCampeonatosModal('Erro: '+erroDoServidor(e)); }
+    });
+  }));
+  document.getElementById('superNovoBtn').addEventListener('click', ()=>{
+    document.getElementById('superAcao').innerHTML = `<div class="card"><b>Novo campeonato</b>
+      <div class="field" style="margin:8px 0;"><label class="f-label">Nome</label><input type="text" id="novoCampNome" style="width:100%;"></div>
+      <div class="field" style="margin:8px 0;"><label class="f-label">Endereço (letras minúsculas, números e hífen)</label><input type="text" id="novoCampSlug" placeholder="copa-mirim" style="width:100%;"></div>
+      <div class="field" style="margin:8px 0;"><label class="f-label">Senha de administrador do campeonato (mín. 8)</label><input type="password" id="novoCampSenha" style="width:100%;"></div>
+      <div class="field" style="margin:8px 0;"><label class="f-label">Copiar a estrutura (modalidades, regras, edital, crachá) de</label>
+        <select id="novoCampClonar" style="width:100%;"><option value="">— começar do zero —</option>${todos.map(c=>`<option value="${_campEsc(c.slug)}">${_campEsc(c.nome)}</option>`).join('')}</select></div>
+      <label class="hint"><input type="checkbox" id="novoCampPublico" checked> aparece na lista pública</label>
+      <div class="modal-actions"><button class="btn" id="novoCampOk">Criar</button></div></div>`;
+    document.getElementById('novoCampOk').addEventListener('click', async ()=>{
+      const nome = document.getElementById('novoCampNome').value.trim();
+      const slug = document.getElementById('novoCampSlug').value.trim().toLowerCase();
+      const senha = document.getElementById('novoCampSenha').value;
+      if(!nome || !/^[a-z0-9][a-z0-9-]{1,40}$/.test(slug)) return renderCampeonatosModal('Informe o nome e um endereço válido (2 a 41 letras minúsculas, números ou hífen).');
+      if(senha.length < 8) return renderCampeonatosModal('A senha precisa ter pelo menos 8 caracteres.');
+      const h = await gerarHashSegredo(senha);
+      try{
+        await rpc('super_criar', {p_token: superToken, p_slug: slug, p_nome: nome, p_publico: document.getElementById('novoCampPublico').checked,
+          p_salt: h.salt, p_algo: h.algo, p_iter: h.iter, p_hash: h.hash, p_clonar_de: document.getElementById('novoCampClonar').value || null});
+        renderCampeonatosModal('Campeonato criado: '+nome+'.');
+      }catch(e){ renderCampeonatosModal(/slug_existente/.test(erroDoServidor(e)) ? 'Esse endereço já existe.' : 'Erro: '+erroDoServidor(e)); }
+    });
+  });
+  document.getElementById('superMinhaSenhaBtn').addEventListener('click', ()=>{
+    document.getElementById('superAcao').innerHTML = `<div class="card"><b>Trocar a senha do superadministrador</b>
+      <div class="field" style="margin:8px 0;"><label class="f-label">Senha atual</label><input type="password" id="superSenhaAtual" style="width:100%;"></div>
+      <div class="field" style="margin:8px 0;"><label class="f-label">Nova senha (mín. 12 caracteres)</label><input type="password" id="superSenhaNova" style="width:100%;"></div>
+      <div class="modal-actions"><button class="btn" id="superSenhaTrocarOk">Trocar</button></div></div>`;
+    document.getElementById('superSenhaTrocarOk').addEventListener('click', async ()=>{
+      const atual = document.getElementById('superSenhaAtual').value, nova = document.getElementById('superSenhaNova').value;
+      if(nova.length < 12) return renderCampeonatosModal('A senha do superadministrador precisa ter pelo menos 12 caracteres.');
+      try{
+        const info = await rpc('admin_info', {p_campeonato: '_super'});
+        const kAtual = await calcularVerificador(atual, info);
+        const h = await gerarHashSegredo(nova);
+        const ok = await rpc('super_trocar_senha', {p_token: superToken, p_k_atual: kAtual, p_salt: h.salt, p_algo: h.algo, p_iter: h.iter, p_hash: h.hash});
+        renderCampeonatosModal(ok===true ? 'Senha do superadministrador alterada.' : 'Senha atual incorreta.');
+      }catch(e){ renderCampeonatosModal('Erro: '+erroDoServidor(e)); }
+    });
+  });
+  document.getElementById('superSairBtn').addEventListener('click', async ()=>{
+    const t = superToken; superToken = null;
+    try{ await rpc('sessao_encerrar', {p_token: t}); }catch(e){}
+    renderCampeonatosModal();
+  });
+}
+async function superEntrar(){
+  const senha = document.getElementById('superSenha').value, cod = document.getElementById('superTotp').value.replace(/\s/g,'');
+  if(!senha) return;
+  try{
+    const info = await rpc('admin_info', {p_campeonato: '_super'});
+    if(!info) return renderCampeonatosModal('Superadministrador não configurado no servidor.');
+    const k = await calcularVerificador(senha, info);
+    const sessao = await rpcLogin('super_login', {p_k: k, p_totp: cod || null, p_backup: null});
+    superToken = sessao.token;
+    renderCampeonatosModal();
+  }catch(e){
+    const c = erroDoServidor(e);
+    renderCampeonatosModal(/muitas_tentativas/.test(c) ? 'Muitas tentativas erradas. Aguarde alguns minutos.' : /credenciais_invalidas/.test(c) ? 'Senha ou código incorretos.' : 'Não foi possível entrar agora.');
+  }
+}
 
 /* ===================== ALTERAR SENHA ===================== */
 function openChangePasswordModal(){
@@ -9342,6 +9488,7 @@ const FECHAR_MODAL_POR_ID = {
   painelModal: closePainelModal,
   solicitarPrivacidadeModal: fecharSolicitarPrivacidadeModal,
   solicitacoesPrivacidadeModal: fecharSolicitacoesPrivacidadeModal,
+  campeonatosModal: ()=> document.getElementById('campeonatosModal').classList.remove('open'),
   editarAvisoPrivacidadeModal: fecharEditarAvisoPrivacidadeModal,
   editarRegulamentoModal: fecharEditarRegulamentoModal,
   lancamentoJogadorModal: fecharLancamentoJogadorModal,
@@ -11225,6 +11372,15 @@ function mostrarErroCarregamentoInicial(){
   await loadState();
   syncCarregarConfig();
   atualizarSyncStatusUi();
+  if(CAMPEONATO!==CAMPEONATO_PADRAO){
+    // endereço de um campeonato que não existe: avisa em vez de abrir um app vazio
+    let existe = true;
+    try{ existe = !!(await rpc('campeonato_info', {p_slug: CAMPEONATO})); }catch(e){}
+    if(!existe){
+      document.body.innerHTML = '<div style="font-family:sans-serif;max-width:520px;margin:12vh auto;padding:24px;text-align:center;"><h2>Campeonato não encontrado</h2><p>O endereço <b>?c='+CAMPEONATO.replace(/[^a-z0-9-]/g,'')+'</b> não existe.</p><p><a href="./">Abrir o campeonato principal</a></p></div>';
+      return;
+    }
+  }
   await privRestaurarSessao(); // reconhece uma sessão de admin/Equipe já aberta nesta aba, antes da 1ª sincronização (que já traz os dados privados)
   // Projetos gratuitos do Supabase "hibernam" após um tempo sem uso — a primeiríssima
   // requisição depois disso costuma responder rápido, mas VAZIA (sem erro nenhum,
@@ -11301,6 +11457,8 @@ function mostrarErroCarregamentoInicial(){
   document.getElementById('closePainelModal2').addEventListener('click', closePainelModal);
   document.getElementById('painelModal').addEventListener('click', (e)=>{ if(e.target.id==='painelModal') closePainelModal(); });
   document.getElementById('btnAdmin').addEventListener('click', ()=>{ isAdmin ? doLogout() : openLoginModal(); });
+  document.getElementById('btnCampeonatos').addEventListener('click', abrirCampeonatosModal);
+  document.getElementById('closeCampeonatosModal').addEventListener('click', ()=> document.getElementById('campeonatosModal').classList.remove('open'));
   document.getElementById('subtitleInfoBtn').addEventListener('click', (e)=>{ e.stopPropagation(); toggleSubtitlePopover(); });
   document.getElementById('btnMoreOptions').addEventListener('click', (e)=>{ e.stopPropagation(); toggleMoreOptionsMenu(); });
   document.getElementById('moreOptionsMenu').addEventListener('click', (e)=>{

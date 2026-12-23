@@ -31,3 +31,25 @@ O login de admin e de Equipe passa a ser conferido **no servidor** (funções `a
   `update jim_privado set dados = '{"hash":"...","salt":"...","algo":"pbkdf2","iter":600000}', atualizado_em = clock_timestamp() where id = 'config:adminAuth';`
 - Escritas gerais (placar, equipes, inscritos) continuam abertas à chave pública, como antes —
   só os dados sensíveis acima foram protegidos.
+
+---
+
+# Vários campeonatos (migracao_campeonatos.sql)
+
+Rode DEPOIS de `migracao_privado.sql`. Tudo o que existe hoje vira o campeonato `jim2026`
+(o endereço atual do app continua abrindo ele). Cada campeonato tem senha de admin, 2FA e
+códigos de Equipe próprios; o app escolhe o campeonato pelo endereço (`?c=copa-mirim`).
+
+**Superadministrador:** começa com a MESMA senha atual de admin. Em **🏆 Campeonatos →
+Superadministrador** você cria/clona/arquiva campeonatos, abre qualquer um como admin e
+redefine a senha de admin de um campeonato. Troque a senha do superadmin logo no primeiro uso
+(mín. 12 caracteres). O superadmin ainda não tem 2FA pelo app: use senha longa.
+
+**Ordem:** rode o SQL → eu publico o app → só então crie campeonatos novos. Abas antigas do app
+continuam funcionando no `jim2026` até recarregar.
+
+**Limites:** placar/equipes/inscritos continuam graváveis com a chave pública (como antes); o
+isolamento entre campeonatos vale para os dados privados e para o login. Arquivar um campeonato
+bloqueia só a gravação de dados privados.
+
+**Liberar bloqueio de tentativas:** `delete from jim_tentativas;`
