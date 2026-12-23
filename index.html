@@ -2444,6 +2444,7 @@ const CAMPEONATO = (()=>{
   try{ const c = new URLSearchParams(location.search).get('c'); if(c && /^[a-z0-9][a-z0-9-]{1,40}$/.test(c)) return c; }catch(e){}
   return CAMPEONATO_PADRAO;
 })();
+const HUB = (()=>{ try{ return !new URLSearchParams(location.search).has('c'); }catch(e){ return false; } })(); // sem ?c= abre a página inicial (lista de campeonatos), sem carregar nenhum campeonato
 function syncChaveImagem(ref){ return CAMPEONATO===CAMPEONATO_PADRAO ? ref : CAMPEONATO+'__'+ref; } // imagens de campeonatos diferentes nunca se misturam no Storage
 const SYNC_INTERVAL_MS = 20000;
 const SYNC_TIMEOUT_MS = 10000; // nunca deixa uma requisição travada segurar o ciclo de sync
@@ -3647,7 +3648,7 @@ function adminDisabled(){ return isAdmin ? '' : 'disabled'; }
 /* ===================== CAMPEONATOS E ADMIN GERAL ===================== */
 let superToken = null; // só em memória: recarregar a página exige entrar de novo
 const _campEsc = (t)=> String(t==null?'':t).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-function _campUrl(slug){ return slug===CAMPEONATO_PADRAO ? './' : '?c='+encodeURIComponent(slug); }
+function _campUrl(slug){ return '?c='+encodeURIComponent(slug); }
 async function abrirCampeonatosModal(){
   document.getElementById('campeonatosModal').classList.add('open');
   await renderCampeonatosModal();
@@ -3657,6 +3658,7 @@ async function renderCampeonatosModal(msg){
   let publicos = [];
   try{ publicos = (await rpc('campeonatos_listar')) || []; }catch(e){ body.innerHTML = '<p class="hint">Não foi possível carregar a lista agora (sem internet?).</p>'; return; }
   let html = msg ? `<p class="hint" style="color:var(--crimson);">${_campEsc(msg)}</p>` : '';
+  if(!HUB) html += '<p style="margin:0 0 10px;"><a href="./">← Página inicial</a></p>';
   html += '<div style="display:flex; flex-direction:column; gap:6px; margin-bottom:14px;">' + publicos.map(c=>
     `<a href="${_campUrl(c.slug)}" class="btn ${c.slug===CAMPEONATO?'':'secondary'}" style="text-decoration:none; text-align:left;">${_campEsc(c.nome)}${c.status==='arquivado'?' <span class="hint">(arquivado)</span>':''}${c.slug===CAMPEONATO?' ✓':''}</a>`).join('') + '</div>';
   if(!superToken){
@@ -11360,7 +11362,74 @@ function mostrarErroCarregamentoInicial(){
     <button class="btn" onclick="location.reload()">🔄 Tentar de novo</button>
   </div>`;
 }
+/* ===================== PÁGINA INICIAL (hub de campeonatos) =====================
+   Enxuta de propósito: não carrega nenhum campeonato nem sincroniza o STATE -- só a lista de
+   campeonatos públicos (1 chamada) e, depois dela já na tela, um resumo de jogos ao vivo e
+   próximos (1 consulta pequena por campeonato). Entrar (admin/Equipe) leva direto ao campeonato
+   certo com o login já aberto (?entrar=admin|equipe). */
+function _hubEsc(t){ return String(t==null?'':t).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+async function iniciarHub(){
+  document.title = 'Campeonatos — Colégio Marista São José';
+  document.querySelectorAll('.topbar, .app').forEach(el=> el.style.display = 'none');
+  const css = document.createElement('style');
+  css.textContent = `#hub{max-width:760px; margin:0 auto; padding:28px 16px 40px; font-family:inherit; color:var(--navy,#1F2937);}
+    #hub h1{font-size:26px; margin:0 0 2px;} #hub .sub{color:var(--muted,#6B7280); margin:0 0 22px; font-size:14px;}
+    #hub .camp{display:flex; align-items:center; gap:12px; flex-wrap:wrap; background:#fff; border:1px solid var(--border,#E5E7EB); border-radius:12px; padding:14px 16px; margin-bottom:10px;}
+    #hub .camp .nome{flex:1; min-width:180px; font-weight:700; font-size:16px;} #hub .camp.arq{opacity:.65;}
+    #hub .camp a.abrir{background:var(--navy,#1F2937); color:#fff; text-decoration:none; padding:8px 16px; border-radius:8px; font-weight:600;}
+    #hub .camp .entrar{font-size:12.5px; color:var(--muted,#6B7280);} #hub .camp .entrar a{color:inherit; margin-left:8px;}
+    #hub h2{font-size:15px; margin:26px 0 8px;} #hub .jogo{display:flex; gap:10px; align-items:baseline; padding:7px 0; border-bottom:1px solid var(--border,#E5E7EB); font-size:14px;}
+    #hub .jogo .quando{min-width:92px; font-variant-numeric:tabular-nums;} #hub .jogo .camp-tag{margin-left:auto; font-size:12px; color:var(--muted,#6B7280);}
+    #hub .rodape{margin-top:30px; font-size:12.5px; color:var(--muted,#6B7280); display:flex; gap:16px; flex-wrap:wrap;} #hub .rodape a{color:inherit; cursor:pointer;}`;
+  document.head.appendChild(css);
+  const hub = document.createElement('div');
+  hub.id = 'hub';
+  hub.innerHTML = `<h1>Campeonatos</h1><p class="sub">Colégio Marista São José — Montes Claros</p>
+    <div id="hubLista"><p class="hint">Carregando…</p></div><div id="hubJogos"></div>
+    <div class="rodape"><a id="hubAdminGeral">🔒 Admin Geral</a></div>`;
+  document.body.prepend(hub);
+  document.getElementById('hubAdminGeral').addEventListener('click', abrirCampeonatosModal);
+  document.getElementById('closeCampeonatosModal').addEventListener('click', ()=> document.getElementById('campeonatosModal').classList.remove('open'));
+  document.getElementById('campeonatosModal').addEventListener('click', (e)=>{ if(e.target.id==='campeonatosModal') e.target.classList.remove('open'); });
+  let lista = [];
+  try{ lista = (await rpc('campeonatos_listar')) || []; }
+  catch(e){ document.getElementById('hubLista').innerHTML = '<p class="hint">Não foi possível carregar agora. Verifique a internet e <a href="./">tente de novo</a>.</p>'; return; }
+  const el = document.getElementById('hubLista');
+  el.innerHTML = lista.length ? lista.map(c=>{
+    const q = encodeURIComponent(c.slug);
+    return `<div class="camp ${c.status==='arquivado'?'arq':''}"><span class="nome">${_hubEsc(c.nome)}${c.status==='arquivado'?' <span class="hint">(encerrado)</span>':''}</span>
+      <span class="entrar">Entrar como <a href="?c=${q}&entrar=admin">Administrador</a><a href="?c=${q}&entrar=equipe">Equipe</a></span>
+      <a class="abrir" href="?c=${q}">Abrir</a></div>`;
+  }).join('') : '<p class="hint">Nenhum campeonato público no momento.</p>';
+  hubCarregarJogos(lista.filter(c=>c.status!=='arquivado').slice(0,6)).catch(()=>{});
+}
+/* Jogos ao vivo e próximos (de todos os campeonatos ativos), já depois da lista na tela. */
+async function hubCarregarJogos(camps){
+  const hoje = new Date().toLocaleDateString('sv'); // AAAA-MM-DD no fuso do aparelho
+  const agora = Date.now();
+  const resultados = await Promise.all(camps.map(async c=>{
+    const linhas = await syncRequisicao('GET', `/rest/v1/${SYNC_TABLE}?campeonato=eq.${encodeURIComponent(c.slug)}&tabela=in.(games,teams)&deletado=eq.false&select=tabela,registro_id,dados&limit=1000`);
+    const nomes = {};
+    (linhas||[]).filter(l=>l.tabela==='teams' && l.dados).forEach(l=>{ nomes[l.registro_id] = l.dados.label || l.registro_id; });
+    return (linhas||[]).filter(l=>l.tabela==='games' && l.dados).map(l=>{
+      const g = l.dados;
+      if(g.wo || (g.scoreA!=null && g.scoreB!=null) || !g.data) return null;
+      const inicio = g.hora ? new Date(`${g.data}T${g.hora}`).getTime() : NaN;
+      const aoVivo = !isNaN(inicio) && inicio <= agora && agora - inicio < 3*3600*1000; // começou há menos de 3 h e ainda sem placar final
+      if(!aoVivo && g.data < hoje) return null;
+      return {aoVivo, data:g.data, hora:g.hora||'', camp:c.nome, slug:c.slug, modalidade:g.modalidade||'', a:nomes[g.teamA]||g.teamA, b:nomes[g.teamB]||g.teamB};
+    }).filter(Boolean);
+  }));
+  const jogos = resultados.flat().sort((x,y)=> (y.aoVivo-x.aoVivo) || (x.data+x.hora).localeCompare(y.data+y.hora)).slice(0,8);
+  if(!jogos.length) return;
+  document.getElementById('hubJogos').innerHTML = '<h2>Ao vivo e a seguir</h2>' + jogos.map(j=>{
+    const quando = j.aoVivo ? '🔴 Ao vivo' : `${j.data.split('-').reverse().slice(0,2).join('/')}${j.hora?' '+j.hora:''}`;
+    return `<a class="jogo" style="text-decoration:none; color:inherit;" href="?c=${encodeURIComponent(j.slug)}"><span class="quando">${quando}</span><span>${_hubEsc(j.a)} × ${_hubEsc(j.b)}${j.modalidade?` <span class="hint">· ${_hubEsc(j.modalidade)}</span>`:''}</span><span class="camp-tag">${_hubEsc(j.camp)}</span></a>`;
+  }).join('');
+}
+
 (async function init(){
+  if(HUB){ await iniciarHub(); return; }
   // Sem localStorage: STATE começa vazio (defaultState) e só fica completo depois da
   // primeira sincronização com o Supabase, logo abaixo — é de lá que vêm todos os dados
   // reais (Equipes, jogos, inscritos, config, senha de admin etc.), toda vez que a
@@ -11667,6 +11736,15 @@ function mostrarErroCarregamentoInicial(){
   // toa. Mesma função renderAll() já usada em todo o resto do app depois de qualquer
   // mudança de STATE -- não é um caminho novo, só mais uma chamada a ela.
   hydrateImageCacheInscritos().then(qtd=>{ if(qtd>0) renderAll(); }).catch(()=>{});
+  // Vindo da página inicial com "Entrar como ...": já abre o login do tipo escolhido
+  try{
+    const entrar = new URLSearchParams(location.search).get('entrar');
+    if(entrar && !isAdmin && !accessoEquipeId){
+      openLoginModal();
+      if(entrar==='equipe') document.getElementById('linkModoCodigoEquipe').click();
+    }
+    if(entrar) history.replaceState(null, '', '?c=' + encodeURIComponent(CAMPEONATO));
+  }catch(e){}
 })();
 </script>
 <script>
