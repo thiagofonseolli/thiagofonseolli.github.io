@@ -2,6 +2,7 @@
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8" />
+<link rel="preconnect" href="https://iotvvngpabasjfkegorx.supabase.co" crossorigin>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>JIM 2026 — Painel de Gestão</title>
 <style>
@@ -2401,6 +2402,20 @@ async function finalizarSenhaAdminSeNecessario(){
     delete STATE._adminPasswordPendenteMigracao;
     await saveState();
   } else if(!STATE.adminPasswordHash){
+    // TRAVA DE SEGURANÇA: só cria a senha padrão se a nuvem CONFIRMADAMENTE não tem uma.
+    // Já aconteceu de uma puxada incompleta (limite de 1000 linhas por resposta) não trazer
+    // a linha config:adminAuth a tempo -- sem esta conferência direta, o app concluía "não há
+    // senha" e SOBRESCREVIA a senha real de admin, na nuvem, pela padrão. Na dúvida (erro de
+    // rede, linha existe), não escreve nada.
+    let existeNaNuvem = true;
+    try{
+      const r = await syncRequisicao('GET', `/rest/v1/${SYNC_TABLE}?id=eq.config:adminAuth&select=id,deletado`);
+      existeNaNuvem = !!(r && r.length && !r[0].deletado);
+    }catch(e){ existeNaNuvem = true; }
+    if(existeNaNuvem){
+      try{ syncLastPull = null; await syncPuxarNovidades(); syncAtualizarRetratoPosPull(); }catch(e){}
+      return; // se mesmo assim faltar, o login de admin fica indisponível até recarregar -- melhor que trocar a senha
+    }
     await definirSenhaAdmin(DEFAULT_ADMIN_PASSWORD);
     await saveState();
   }
@@ -2943,23 +2958,39 @@ async function syncEnviarPendentes(){
   });
   return linhas.length;
 }
+/* O Supabase (PostgREST) limita cada resposta a 1000 linhas, MESMO pedindo mais (limit=2000
+   era silenciosamente cortado em 1000). Com mais de 1000 linhas na tabela -- o que acontece
+   rápido, já que linhas apagadas ("deletado") continuam existindo -- a primeira puxada
+   trazia só as 1000 mais antigas e o resto (equipes, inscritos...) só chegava no ciclo
+   seguinte, ~20s depois, deixando a tela inicial vazia nesse meio-tempo. Agora pagina até
+   esgotar: da 2ª página em diante usa "keyset" (atualizado_em + id) em vez de só
+   "atualizado_em > X", pra não perder linhas com o MESMO horário na fronteira entre
+   duas páginas. */
+const SYNC_PAGINA_LINHAS = 1000; // igual ao teto do servidor
 async function syncPuxarNovidades(){
   const desde = syncLastPull || '1970-01-01T00:00:00Z';
-  const linhas = await syncRequisicao('GET',
-    `/rest/v1/${SYNC_TABLE}?atualizado_em=gt.${encodeURIComponent(desde)}&order=atualizado_em.asc&limit=2000`);
-  if(!linhas || !linhas.length) return 0;
   let aplicadas = 0, maiorTimestamp = desde;
+  let filtro = `atualizado_em=gt.${encodeURIComponent(desde)}`;
   syncImagensPendentesDePull = [];
-  linhas.forEach(linha=>{
-    if(linha.atualizado_em > maiorTimestamp) maiorTimestamp = linha.atualizado_em;
-    if(linha.dispositivo === syncDeviceId) return; // não precisa reaplicar o que este dispositivo mandou
-    if(linha.tabela==='sumula_evento') syncAplicarEvento(linha);
-    else if(linha.tabela==='sumula_presenca') syncAplicarPresenca(linha);
-    else syncAplicarLinha(linha);
-    aplicadas++;
-  });
+  for(let pagina=0; pagina<200; pagina++){
+    const linhas = await syncRequisicao('GET',
+      `/rest/v1/${SYNC_TABLE}?${filtro}&order=atualizado_em.asc,id.asc&limit=${SYNC_PAGINA_LINHAS}`);
+    if(!linhas || !linhas.length) break;
+    linhas.forEach(linha=>{
+      if(linha.atualizado_em > maiorTimestamp) maiorTimestamp = linha.atualizado_em;
+      if(linha.dispositivo === syncDeviceId) return; // não precisa reaplicar o que este dispositivo mandou
+      if(linha.tabela==='sumula_evento') syncAplicarEvento(linha);
+      else if(linha.tabela==='sumula_presenca') syncAplicarPresenca(linha);
+      else syncAplicarLinha(linha);
+      aplicadas++;
+    });
+    if(linhas.length < SYNC_PAGINA_LINHAS) break;
+    const ultima = linhas[linhas.length-1];
+    const ts = encodeURIComponent('"'+ultima.atualizado_em+'"'), idq = encodeURIComponent('"'+ultima.id+'"'); // aspas: valores podem ter ":" "," etc.
+    filtro = `or=(atualizado_em.gt.${ts},and(atualizado_em.eq.${ts},id.gt.${idq}))`;
+  }
   if(syncImagensPendentesDePull.length) await Promise.all(syncImagensPendentesDePull);
-  syncSalvarLastPull(maiorTimestamp);
+  if(maiorTimestamp !== desde) syncSalvarLastPull(maiorTimestamp);
   return aplicadas;
 }
 
@@ -3100,6 +3131,10 @@ async function syncBaixarImagemSeNecessario(ref){
    syncStatus depois. */
 let syncUltimaPrimeiraPuxadaQtd = 0; // quantas linhas a última puxada inicial (só-puxar) trouxe — usado por init() para decidir se confirma de novo antes de aceitar "nuvem vazia"
 async function syncCiclo(){
+  // Visitante com a aba em segundo plano (celular bloqueado, outra aba) não precisa
+  // consultar o banco a cada 20s -- ao voltar à aba, um ciclo roda na hora (ver
+  // visibilitychange em init()). Admin/Equipe continuam normais (têm envio pendente).
+  if(document.hidden && syncPrimeiroCicloFeito && !isAdmin && !accessoEquipeId) return;
   if(syncCicloEmAndamento) return;
   syncCicloEmAndamento = true;
   syncStatus = 'sincronizando';
@@ -3249,6 +3284,9 @@ async function hydrateImageCacheCriticas(){
    Devolve a quantidade de fotos realmente baixadas, pra quem chamar decidir se vale a
    pena atualizar a tela (ver uso em init()). */
 async function hydrateImageCacheInscritos(){
+  // Visitante comum (abas públicas) nunca mostra foto de inscrito -- só admin/acesso de
+  // Equipe (lista de Inscritos, crachá, cadastro). Pra eles, baixa; pros demais, não gasta rede.
+  if(!isAdmin && !accessoEquipeId) return 0;
   const refs = collectImageRefsInscritos().filter(ref=> !imgGet(ref));
   await Promise.all(refs.map(ref=> syncBaixarImagemSeNecessario(ref)));
   return refs.length;
@@ -3355,6 +3393,7 @@ async function attemptLogin(){
     registrarOperacao('login_admin', 'Login de administrador');
     closeLoginModal();
     renderAll();
+    hydrateImageCacheInscritos().then(qtd=>{ if(qtd>0) renderAll(); }).catch(()=>{}); // fotos de inscrito só são baixadas depois do login
   } else {
     document.getElementById('loginError').style.display='block';
   }
@@ -3381,6 +3420,7 @@ async function attemptLoginTotp(){
     registrarOperacao('login_admin', `Login de administrador${okBackup?' (com código de backup)':''}`);
     closeLoginModal();
     renderAll();
+    hydrateImageCacheInscritos().then(qtd=>{ if(qtd>0) renderAll(); }).catch(()=>{});
   } else {
     document.getElementById('loginTotpError').style.display='block';
   }
@@ -3428,6 +3468,7 @@ async function attemptLoginCodigoEquipe(){
     try{ sessionStorage.setItem(TEAM_ACCESS_SESSION_KEY, teamEncontradoId); }catch(e){}
     closeLoginModal();
     renderAll();
+    hydrateImageCacheInscritos().then(qtd=>{ if(qtd>0) renderAll(); }).catch(()=>{});
   } else {
     document.getElementById('loginCodigoEquipeError').style.display='block';
   }
@@ -11045,6 +11086,10 @@ function mostrarErroCarregamentoInicial(){
   // primeira sincronização com o Supabase, logo abaixo — é de lá que vêm todos os dados
   // reais (Equipes, jogos, inscritos, config, senha de admin etc.), toda vez que a
   // página é aberta.
+  // Ping de "aquecimento" do banco (ver comentário mais abaixo) dispara JÁ, em paralelo com o
+  // carregamento do estado padrão, em vez de esperar -- além de abrir a conexão TLS com o
+  // Supabase mais cedo, o que a busca de verdade reaproveita.
+  const pingAquecimento = syncRequisicao('GET', `/rest/v1/${SYNC_TABLE}?select=id&limit=1`).catch(()=>{});
   await loadState();
   syncCarregarConfig();
   atualizarSyncStatusUi();
@@ -11053,7 +11098,7 @@ function mostrarErroCarregamentoInicial(){
   // simplesmente sem os dados ainda), enquanto o banco acorda de verdade nos
   // bastidores. Esse ping é descartável (resultado e erro são ignorados) só para
   // absorver esse atraso antes da busca de verdade, que decide o que a pessoa vê.
-  try{ await syncRequisicao('GET', `/rest/v1/${SYNC_TABLE}?select=id&limit=1`); }catch(e){}
+  // (o ping já foi disparado no início do init(); só garante que não ficou nada pendente)
   // Espera a primeira sincronização dar certo de verdade antes de mostrar qualquer
   // coisa — nunca revela o painel com um estado "vazio"/desatualizado que só desistiu
   // de esperar, disfarçado de versão final (foi exatamente esse sintoma relatado: a
@@ -11323,6 +11368,7 @@ function mostrarErroCarregamentoInicial(){
   document.getElementById('closeEditalViewBtn2').addEventListener('click', closeEditalViewModal);
   document.getElementById('imprimirEditalViewBtn').addEventListener('click', gerarEditalPdf);
   document.getElementById('editalViewModal').addEventListener('click', (e)=>{ if(e.target.id==='editalViewModal') closeEditalViewModal(); });
+  document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) syncCiclo(); });
   window.addEventListener('beforeunload', (e)=>{ if(dirty){ e.preventDefault(); e.returnValue=''; } });
   renderAll();
   // Fotos de inscritos, em segundo plano, sem travar a abertura do app (ver
