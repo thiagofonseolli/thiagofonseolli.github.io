@@ -828,7 +828,6 @@ var qrcode=function(){var t=function(t,r){var e=t,n=g[r],o=null,i=0,a=null,u=[],
 <script>
 /* ===================== CONSTANTS ===================== */
 const ADMIN_SESSION_KEY = 'jim2026-admin-session';
-const DEFAULT_ADMIN_PASSWORD = 'Marist@Jim2026';
 const FP_POINTS = {A:5,B:4,C:3,D:2,E:0};
 const INDIV_POINTS_FUND = [15,13,11,9,8,7,6,5,4,3,2,1];
 const INDIV_POINTS_EM = [15,13,11,9,8];
@@ -2271,22 +2270,19 @@ async function verificarCodigoBackupTotp(codigoDigitado){
   }
   return false;
 }
+/* Confere a senha de admin NO SERVIDOR (exige sessão de admin ativa). O navegador só manda o
+   verificador K calculado a partir da senha -- nunca recebe o hash guardado. */
 async function verificarSenhaAdmin(senhaDigitada){
-  const resultado = await verificarSegredoComHash(senhaDigitada, {
-    hash: STATE.adminPasswordHash, salt: STATE.adminPasswordSalt,
-    algo: STATE.adminPasswordAlgo, iter: STATE.adminPasswordIter
-  });
-  if(resultado.ok && resultado.upgrade){
-    // Login certo, mas hash ainda no formato legado -- já que a pessoa acabou de provar
-    // que sabe a senha, aproveita pra trocar silenciosamente pro formato mais forte, sem
-    // exigir troca de senha nenhuma.
-    STATE.adminPasswordHash = resultado.upgrade.hash;
-    STATE.adminPasswordSalt = resultado.upgrade.salt;
-    STATE.adminPasswordAlgo = resultado.upgrade.algo;
-    STATE.adminPasswordIter = resultado.upgrade.iter;
-    markDirty();
+  if(!senhaDigitada || !privToken || privPapel!=='admin') return false;
+  try{
+    const info = await rpc('admin_info');
+    if(!info) return false;
+    const k = await calcularVerificador(senhaDigitada, info);
+    return (await rpc('admin_conferir', {p_token: privToken, p_k: k})) === true;
+  }catch(e){
+    privTratarErroDeSessao(e);
+    return false;
   }
-  return resultado.ok;
 }
 async function definirSenhaAdmin(novaSenha){
   const {hash, salt, algo, iter} = await gerarHashSegredo(novaSenha);
@@ -2396,29 +2392,12 @@ async function confirmarAdminSenhaPrompt(){
    nenhuma, usa a senha padrão; (2) um backup salvo antes desta mudança, que ainda trazia
    `adminPassword` em texto puro (ver migração em ensureDefaults) — esse texto é hasheado
    aqui e imediatamente descartado da memória. */
+/* Antes, criava a senha padrão aqui quando "não havia" senha -- e uma leitura incompleta da
+   nuvem já fez isso sobrescrever a senha real. Agora a senha de admin só existe no servidor
+   (ver supabase/migracao_privado.sql) e o app NUNCA a cria sozinho: sobrou só descartar o
+   resquício de uma senha em texto puro vinda de backup antigo, sem enviá-la a lugar nenhum. */
 async function finalizarSenhaAdminSeNecessario(){
-  if(STATE._adminPasswordPendenteMigracao){
-    await definirSenhaAdmin(STATE._adminPasswordPendenteMigracao);
-    delete STATE._adminPasswordPendenteMigracao;
-    await saveState();
-  } else if(!STATE.adminPasswordHash){
-    // TRAVA DE SEGURANÇA: só cria a senha padrão se a nuvem CONFIRMADAMENTE não tem uma.
-    // Já aconteceu de uma puxada incompleta (limite de 1000 linhas por resposta) não trazer
-    // a linha config:adminAuth a tempo -- sem esta conferência direta, o app concluía "não há
-    // senha" e SOBRESCREVIA a senha real de admin, na nuvem, pela padrão. Na dúvida (erro de
-    // rede, linha existe), não escreve nada.
-    let existeNaNuvem = true;
-    try{
-      const r = await syncRequisicao('GET', `/rest/v1/${SYNC_TABLE}?id=eq.config:adminAuth&select=id,deletado`);
-      existeNaNuvem = !!(r && r.length && !r[0].deletado);
-    }catch(e){ existeNaNuvem = true; }
-    if(existeNaNuvem){
-      try{ syncLastPull = null; await syncPuxarNovidades(); syncAtualizarRetratoPosPull(); }catch(e){}
-      return; // se mesmo assim faltar, o login de admin fica indisponível até recarregar -- melhor que trocar a senha
-    }
-    await definirSenhaAdmin(DEFAULT_ADMIN_PASSWORD);
-    await saveState();
-  }
+  delete STATE._adminPasswordPendenteMigracao;
 }
 
 function updateSaveStatus(justSaved, error){
@@ -2506,13 +2485,109 @@ async function syncRequisicao(metodo, caminho, corpo, cabecalhosExtra, corpoCru)
   return texto ? JSON.parse(texto) : null;
 }
 
+/* ===================== DADOS PRIVADOS (login verificado no servidor) =====================
+   Senha/2FA de admin, códigos de acesso das Equipes, alergias/restrições alimentares,
+   pedidos de privacidade (LGPD) e o registro de operações NÃO ficam mais na tabela pública
+   (jim_sync). Vivem numa tabela sem nenhuma permissão pública (jim_privado), acessada só
+   por funções do servidor (RPC) e SÓ depois de um login conferido NO SERVIDOR (ver
+   supabase/migracao_privado.sql). O navegador nunca recebe o hash da senha: calcula um
+   "verificador" K a partir da senha digitada + salt público e o servidor compara. */
+let privToken = null;      // token de sessão devolvido pelo servidor (admin ou equipe)
+let privPapel = null;      // 'admin' | 'equipe' | null (visitante)
+let privTeamId = null;
+const PRIV_SESSION_KEY = 'jim2026-priv-session';
+let syncPrivCursor = {ts:null, id:null};
+// Dados de saúde/códigos que chegam por canal privado antes do registro público do mesmo
+// inscrito/equipe existir em STATE (a ordem de chegada entre as duas fontes não é garantida)
+const syncSaudePendente = new Map();
+const syncSegredosPendente = new Map();
+const SAUDE_CAMPOS = ['restricaoAlimentar','restricoesAlimentares','alergiaMedicamento','alergias'];
+const SEGREDO_CAMPOS = ['codigoAcessoHash','codigoAcessoSalt','codigoAcessoAlgo','codigoAcessoIter','codigoAcessoCifrado','codigoAcessoCifradoIv'];
+const SYNC_PRIV_TABELAS = ['inscrito_saude','team_segredos','solicitacoesPrivacidade','registroOperacoes'];
+const SYNC_CONFIG_PRIV = ['adminAuth','adminTotp'];
+function saudePadrao(){ return {restricaoAlimentar:false, restricoesAlimentares:'', alergiaMedicamento:false, alergias:''}; }
+function syncEhPrivada(tabela, registroId){
+  return SYNC_PRIV_TABELAS.includes(tabela) || (tabela==='config' && SYNC_CONFIG_PRIV.includes(String(registroId)));
+}
+/* Que dados privados ESTA sessão pode ler/gravar (o servidor confere de novo, isto só evita
+   trabalho e tráfego inúteis). Visitante: só registrar um pedido de privacidade novo. */
+function syncPrivPermite(tabela, registroId){
+  if(!syncEhPrivada(tabela, registroId)) return true;
+  if(privPapel==='admin') return true;
+  if(privPapel==='equipe') return tabela==='inscrito_saude' || tabela==='registroOperacoes' || tabela==='solicitacoesPrivacidade';
+  return tabela==='solicitacoesPrivacidade';
+}
+function syncPrivPodeLer(){ return privPapel==='admin' || privPapel==='equipe'; }
+function erroDoServidor(e){
+  const m = String((e && e.message) || e || '');
+  const j = m.match(/"message"\s*:\s*"([^"]+)"/);
+  return j ? j[1] : m;
+}
+async function rpc(nome, args){ return syncRequisicao('POST', `/rest/v1/rpc/${nome}`, args||{}); }
+/* Logins respondem {erro:"..."} (em vez de exceção, pra o servidor conseguir registrar a tentativa errada). */
+async function rpcLogin(nome, args){
+  const r = await rpc(nome, args);
+  if(!r || r.erro) throw new Error('"message":"'+((r&&r.erro)||'credenciais_invalidas')+'"');
+  return r;
+}
+function privSalvarSessao(sessao, persistir){
+  privToken = sessao.token; privPapel = sessao.papel; privTeamId = sessao.team_id || null;
+  try{
+    if(persistir) sessionStorage.setItem(PRIV_SESSION_KEY, JSON.stringify({token:privToken, papel:privPapel, team_id:privTeamId}));
+    else sessionStorage.removeItem(PRIV_SESSION_KEY);
+  }catch(e){}
+}
+function privLimparSessao(){
+  privToken = null; privPapel = null; privTeamId = null;
+  try{ sessionStorage.removeItem(PRIV_SESSION_KEY); }catch(e){}
+}
+function recarregarPagina(){ try{ location.reload(); }catch(e){} }
+/* Verificador K: o MESMO cálculo do hash que o app sempre guardou (PBKDF2, ou SHA-256 no
+   formato legado) -- por isso a senha atual continua valendo depois da migração. */
+async function calcularVerificador(segredo, info){
+  if(!info || !info.salt) return '';
+  if(info.algo==='pbkdf2') return hashPBKDF2(segredo, info.salt, info.iter || PBKDF2_ITERACOES);
+  return hashSenhaAdmin(segredo, info.salt);
+}
+/* Restaura a sessão (guardada só nesta aba, ver PRIV_SESSION_KEY) se o servidor ainda a
+   reconhece. Com 2FA ativa nunca é guardada (ver attemptLoginTotp). */
+async function privRestaurarSessao(){
+  let bruto = null;
+  try{ bruto = sessionStorage.getItem(PRIV_SESSION_KEY); }catch(e){}
+  if(!bruto) return;
+  try{
+    const s = JSON.parse(bruto);
+    const info = await rpc('sessao_info', {p_token: s.token});
+    if(info && info.papel){
+      privToken = s.token; privPapel = info.papel; privTeamId = info.team_id || null;
+      if(privPapel==='admin') isAdmin = true;
+      else accessoEquipeId = privTeamId;
+    } else privLimparSessao();
+  }catch(e){
+    // erro de rede: mantém o que está guardado e tenta de novo na próxima abertura; por ora, visitante
+  }
+}
+/* Sessão recusada pelo servidor (expirou, 12 h): volta a visitante. */
+function privTratarErroDeSessao(e){
+  if(!/sessao_invalida/.test(String((e&&e.message)||e))) return false;
+  privLimparSessao();
+  try{ showAlert('Sua sessão expirou. Entre novamente.'); }catch(_){}
+  setTimeout(recarregarPagina, 1500);
+  return true;
+}
+
 /* ===================== O QUE SINCRONIZA =====================
    "Coleções" são listas de STATE onde cada item tem um identificador estável (id, ou
    key). Cada uma sincroniza item a item — duas pessoas mexendo em itens DIFERENTES da
    mesma lista (duas Equipes diferentes, por exemplo) nunca conflitam entre si.
    Adicionar uma lista nova ao app pra sincronizar é só adicionar uma linha aqui. */
 const SYNC_COLECOES = {
-  teams:                   { lista: ()=> STATE.teams,                   idField: 'id' },
+  teams:                   {
+    lista: ()=> STATE.teams, idField: 'id',
+    // hash/sal/cópia cifrada do código de acesso sincronizam à parte, por canal privado
+    // (tabela "team_segredos") -- nunca saem na tabela pública
+    paraFora: (t)=>{ const r = {...t}; SEGREDO_CAMPOS.forEach(c=> delete r[c]); delete r.codigoAcesso; return r; }
+  },
   modalidadesIndividuais:  { lista: ()=> STATE.modalidadesIndividuais,  idField: 'key' },
   modalidadesArtisticas:   { lista: ()=> STATE.modalidadesArtisticas,   idField: 'id' },
   aglutinadores:           { lista: ()=> STATE.aglutinadores,           idField: 'id' },
@@ -2530,12 +2605,13 @@ const SYNC_COLECOES = {
     // a foto do inscrito sincroniza à parte (tabela "inscrito_foto", ver mais abaixo) —
     // é uma imagem, não um campo de texto, e assim edições nos outros campos do
     // inscrito nunca disputam com uma troca de foto feita em outro dispositivo.
-    paraFora: (a)=>{ const {foto, ...resto} = a; return resto; }
+    // alergias/restrições alimentares também vão à parte (tabela privada "inscrito_saude")
+    paraFora: (a)=>{ const {foto, ...resto} = a; SAUDE_CAMPOS.forEach(c=> delete resto[c]); return resto; }
   }
 };
 // Nomes de tabela que não são uma lista simples (formatos especiais, tratados à parte
 // em syncListarIdsAtuais / syncConstruirLinha / syncAplicarLinha).
-const SYNC_TABELAS_ESPECIAIS = ['modalidades','individual','desfile','desfileVotos','ajustes','sumula_obs','sumula_evento','sumula_presenca','inscrito_foto','config','imagensPendentesUpload'];
+const SYNC_TABELAS_ESPECIAIS = ['inscrito_saude','team_segredos','modalidades','individual','desfile','desfileVotos','ajustes','sumula_obs','sumula_evento','sumula_presenca','inscrito_foto','config','imagensPendentesUpload'];
 const SYNC_TABELAS_DIFF = [...Object.keys(SYNC_COLECOES), ...SYNC_TABELAS_ESPECIAIS];
 const SYNC_CONFIG_CHAVES = ['eventName','headerTexto','headerLogoRef','headerBgRef','crachaLogo1Ref','crachaLogo2Ref','sumulaTipos','sumulaTiposHistorico','regras','tabOrder','crachaConfig','editalHtml','avisoPrivacidadeHtml','adminAuth','adminTotp','codigoAcessoCifraSalt'];
 
@@ -2545,7 +2621,12 @@ function syncColecaoParaFora(nomeColecao, item){
 }
 /* Todos os IDs que existem HOJE para uma tabela — usado tanto pra montar o retrato da
    última sincronização quanto pra detectar remoções (id que sumiu do retrato). */
+function syncSaudeTemDado(a){ return !!(a.restricaoAlimentar || a.alergiaMedicamento || a.restricoesAlimentares || a.alergias); }
+function syncSaudeEmEscopo(a){ return privPapel==='admin' || (privPapel==='equipe' && a.teamId===privTeamId); }
 function syncListarIdsAtuais(tabela){
+  if(SYNC_PRIV_TABELAS.includes(tabela) && !syncPrivPermite(tabela)) return [];
+  if(tabela==='inscrito_saude') return STATE.inscritos.filter(a=> syncSaudeEmEscopo(a) && syncSaudeTemDado(a)).map(a=>String(a.id));
+  if(tabela==='team_segredos') return privPapel==='admin' ? STATE.teams.filter(t=>t.codigoAcessoHash).map(t=>String(t.id)) : [];
   if(SYNC_COLECOES[tabela]){
     const cfg = SYNC_COLECOES[tabela];
     return cfg.lista().map(x=> String(x[cfg.idField]));
@@ -2569,7 +2650,7 @@ function syncListarIdsAtuais(tabela){
   // sem nenhum risco de uma apagar a outra.
   if(tabela==='sumula_presenca') return Object.values(STATE.sumulas).flatMap(s=> (s.presencas||[]).map(p=> String(p.id)));
   if(tabela==='inscrito_foto') return STATE.inscritos.map(a=>String(a.id));
-  if(tabela==='config') return SYNC_CONFIG_CHAVES;
+  if(tabela==='config') return privPapel==='admin' ? SYNC_CONFIG_CHAVES : SYNC_CONFIG_CHAVES.filter(k=> !SYNC_CONFIG_PRIV.includes(k));
   if(tabela==='imagensPendentesUpload') return Object.keys(STATE.imagensPendentesUpload);
   return [];
 }
@@ -2620,6 +2701,18 @@ function syncConstruirLinha(tabela, registroId){
     const a = STATE.inscritos.find(x=> String(x.id)===String(registroId));
     const foto = a ? a.foto : '';
     return {...base, dados: foto || null, deletado: !foto};
+  }
+  if(tabela==='inscrito_saude'){
+    const a = STATE.inscritos.find(x=> String(x.id)===String(registroId));
+    const tem = !!(a && syncSaudeEmEscopo(a) && syncSaudeTemDado(a));
+    return {...base, dados: tem ? {teamId:a.teamId, restricaoAlimentar:!!a.restricaoAlimentar, restricoesAlimentares:a.restricoesAlimentares||'', alergiaMedicamento:!!a.alergiaMedicamento, alergias:a.alergias||''} : null, deletado: !tem};
+  }
+  if(tabela==='team_segredos'){
+    const t = STATE.teams.find(x=> String(x.id)===String(registroId));
+    const tem = !!(t && t.codigoAcessoHash);
+    let d = null;
+    if(tem){ d = {}; SEGREDO_CAMPOS.forEach(c=>{ if(t[c]!==undefined && t[c]!==null) d[c] = t[c]; }); }
+    return {...base, dados: d, deletado: !tem};
   }
   if(tabela==='imagensPendentesUpload'){
     const existe = Object.prototype.hasOwnProperty.call(STATE.imagensPendentesUpload, registroId);
@@ -2689,8 +2782,21 @@ function syncColecaoAplicarLinha(nomeColecao, linha){
   if(!linha.dados) return;
   let item = linha.dados;
   if(nomeColecao==='inscritos'){
-    // preserva a referência local de foto (sincronizada à parte, ver "inscrito_foto")
-    item = {...item, foto: idx>=0 ? arr[idx].foto : ''};
+    // preserva a referência local de foto (sincronizada à parte, ver "inscrito_foto") e os
+    // dados de saúde (idem, canal privado -- a linha pública não os traz)
+    const atual = idx>=0 ? arr[idx] : null;
+    const saude = atual ? Object.fromEntries(SAUDE_CAMPOS.map(c=>[c, atual[c]])) : {...saudePadrao(), ...(syncSaudePendente.get(String(item.id))||{})};
+    syncSaudePendente.delete(String(item.id));
+    item = {...item, ...saude, foto: atual ? atual.foto : ''};
+  } else if(nomeColecao==='teams'){
+    const atual = idx>=0 ? arr[idx] : null;
+    const seg = {};
+    SEGREDO_CAMPOS.forEach(c=>{
+      const v = atual ? atual[c] : (syncSegredosPendente.get(String(item.id))||{})[c];
+      if(v!==undefined) seg[c] = v;
+    });
+    syncSegredosPendente.delete(String(item.id));
+    item = {...item, ...seg};
   }
   if(idx>=0) arr[idx] = item; else arr.push(item);
 }
@@ -2748,6 +2854,24 @@ function syncAplicarLinha(linha){
     // STATE.inscritos (já com essa referência aplicada) e busca só o que ainda não
     // estiver em IMG_CACHE, sem travar a sincronização nem a tela.
     if(a) a.foto = deletado ? '' : (dados||'');
+    return;
+  }
+  if(tabela==='inscrito_saude'){
+    if(syncTemEdicaoLocalPendente('inscrito_saude', registro_id)) return;
+    const a = STATE.inscritos.find(x=> String(x.id)===String(registro_id));
+    const novo = (deletado || !dados) ? saudePadrao() : {
+      restricaoAlimentar: !!dados.restricaoAlimentar, restricoesAlimentares: dados.restricoesAlimentares||'',
+      alergiaMedicamento: !!dados.alergiaMedicamento, alergias: dados.alergias||'' };
+    if(a) Object.assign(a, novo); else syncSaudePendente.set(String(registro_id), novo);
+    return;
+  }
+  if(tabela==='team_segredos'){
+    if(syncTemEdicaoLocalPendente('team_segredos', registro_id)) return;
+    const t = STATE.teams.find(x=> String(x.id)===String(registro_id));
+    const novo = {};
+    SEGREDO_CAMPOS.forEach(c=>{ if(!deletado && dados && dados[c]!==undefined) novo[c] = dados[c]; });
+    if(t){ SEGREDO_CAMPOS.forEach(c=> delete t[c]); Object.assign(t, novo); }
+    else syncSegredosPendente.set(String(registro_id), novo);
     return;
   }
   if(tabela==='imagensPendentesUpload'){
@@ -2852,6 +2976,7 @@ function syncMarcarPendente(tabela, registroId){ syncPendentes.set(`${tabela}:${
 
 function syncDetectarMudancasEAgendar(){
   SYNC_TABELAS_DIFF.forEach(tabela=>{
+    if(SYNC_PRIV_TABELAS.includes(tabela) && !syncPrivPermite(tabela)) return; // sem sessão pra isso: nem compara (ausência de dado NÃO é remoção)
     const anterior = syncUltimoRetrato[tabela] || {};
     const idsAtuaisSet = new Set();
     if(SYNC_COLECOES[tabela]){
@@ -2926,7 +3051,14 @@ function syncAtualizarRetratoPosPull(){
 
 async function syncEnviarLote(linhas){
   if(!linhas.length) return;
-  await syncRequisicao('POST', `/rest/v1/${SYNC_TABLE}`, linhas, { 'Prefer': 'resolution=merge-duplicates,return=minimal' });
+  const privadas = linhas.filter(l=> syncEhPrivada(l.tabela, l.registro_id));
+  const publicas = linhas.filter(l=> !syncEhPrivada(l.tabela, l.registro_id));
+  if(publicas.length) await syncRequisicao('POST', `/rest/v1/${SYNC_TABLE}`, publicas, { 'Prefer': 'resolution=merge-duplicates,return=minimal' });
+  const permitidas = privadas.filter(l=> syncPrivPermite(l.tabela, l.registro_id));
+  for(let i=0; i<permitidas.length; i+=200){
+    const lote = permitidas.slice(i, i+200).map(l=>({tabela:l.tabela, registro_id:l.registro_id, dados:l.dados, deletado:!!l.deletado, dispositivo:l.dispositivo}));
+    await rpc('privado_push', {p_token: privToken, p_linhas: lote});
+  }
 }
 /* Deleções de jogo/check-in/evento são raras (desfazer um lançamento) e precisam do
    contexto na hora — em vez de esperar o próximo ciclo, mandamos imediatamente. Erro de
@@ -2989,8 +3121,25 @@ async function syncPuxarNovidades(){
     const ts = encodeURIComponent('"'+ultima.atualizado_em+'"'), idq = encodeURIComponent('"'+ultima.id+'"'); // aspas: valores podem ter ":" "," etc.
     filtro = `or=(atualizado_em.gt.${ts},and(atualizado_em.eq.${ts},id.gt.${idq}))`;
   }
+  if(syncPrivPodeLer()) aplicadas += await syncPuxarPrivado();
   if(syncImagensPendentesDePull.length) await Promise.all(syncImagensPendentesDePull);
   if(maiorTimestamp !== desde) syncSalvarLastPull(maiorTimestamp);
+  return aplicadas;
+}
+/* Mesma ideia da puxada pública, mas pelo canal privado (RPC, exige sessão): admin recebe
+   tudo; uma Equipe só recebe a saúde dos inscritos da própria Equipe. */
+async function syncPuxarPrivado(){
+  let aplicadas = 0;
+  for(let pagina=0; pagina<200; pagina++){
+    const linhas = await rpc('privado_pull', {p_token: privToken, p_apos_ts: syncPrivCursor.ts, p_apos_id: syncPrivCursor.id, p_limite: SYNC_PAGINA_LINHAS});
+    if(!linhas || !linhas.length) break;
+    linhas.forEach(linha=>{
+      if(linha.dispositivo !== syncDeviceId) { syncAplicarLinha(linha); aplicadas++; }
+    });
+    const ultima = linhas[linhas.length-1];
+    syncPrivCursor = {ts: ultima.atualizado_em, id: ultima.id};
+    if(linhas.length < SYNC_PAGINA_LINHAS) break;
+  }
   return aplicadas;
 }
 
@@ -3185,6 +3334,7 @@ async function syncCiclo(){
   }catch(e){
     syncStatus = 'erro';
     syncLastErrorMsg = String(e.message||e);
+    privTratarErroDeSessao(e);
     // Não marca syncPrimeiroCicloFeito=true aqui: se a primeira puxada falhou, o
     // dispositivo continua "sem dados reais ainda" e a próxima tentativa (seja o timer
     // de 20s, seja o retry em init()) vai tentar de novo em modo só-puxar, em vez de
@@ -3340,27 +3490,6 @@ function inlineImagesForExport(stateCopy){
    etapas. A todo login deve ser pedido o código autenticador"). Sem a verificação em
    duas etapas ativada, mantém o comportamento de sempre (sessionStorage cobre o caso
    comum de recarregar a página sem perder a sessão). */
-function restoreAdminSession(){
-  if(STATE.adminTotpEnabled){
-    try{ sessionStorage.removeItem(ADMIN_SESSION_KEY); }catch(e){}
-    isAdmin = false;
-    return;
-  }
-  try{ isAdmin = sessionStorage.getItem(ADMIN_SESSION_KEY)==='1'; }catch(e){ isAdmin = false; }
-}
-/* Restaura o modo de acesso restrito de Equipe entre uma navegação e outra na mesma
-   aba/sessão do navegador (ex.: um representante que atualiza a página no meio do
-   cadastro não perde o acesso). Só restaura se a Equipe e o código ainda baterem —
-   protege contra um código já regenerado/trocado enquanto essa sessão ficou aberta. */
-function restoreAcessoEquipeSession(){
-  try{
-    const teamId = sessionStorage.getItem(TEAM_ACCESS_SESSION_KEY);
-    if(!teamId) return;
-    const team = STATE.teams.find(t=>t.id===teamId);
-    accessoEquipeId = team ? team.id : null;
-    if(!team) sessionStorage.removeItem(TEAM_ACCESS_SESSION_KEY);
-  }catch(e){ accessoEquipeId = null; }
-}
 function openLoginModal(){
   document.getElementById('loginError').style.display='none';
   document.getElementById('loginPassword').value='';
@@ -3376,116 +3505,121 @@ function openLoginModal(){
 }
 function closeLoginModal(){ document.getElementById('loginModal').classList.remove('open'); }
 let _loginSenhaConfirmadaAguardandoTotp = null; // guarda a senha só entre a etapa 1 (senha) e a 2 (código), pra terminar o login sem pedir a senha de novo
+let _loginVerificadorPendente = null, _loginInfoPendente = null;
+function mostrarErroLogin(elId, e, textoPadrao){
+  const el = document.getElementById(elId);
+  if(!el.dataset.padrao) el.dataset.padrao = el.textContent;
+  const cod = erroDoServidor(e);
+  if(/muitas_tentativas/.test(cod)) el.textContent = 'Muitas tentativas erradas. Aguarde alguns minutos e tente de novo.';
+  else if(/credenciais_invalidas/.test(cod) || !e) el.textContent = textoPadrao || el.dataset.padrao;
+  else el.textContent = 'Não foi possível entrar agora (sem internet ou servidor indisponível). Tente de novo.';
+  el.style.display = 'block';
+}
+/* Depois de qualquer login com sucesso: baixa os dados privados que essa sessão pode ver
+   (admin: tudo; Equipe: saúde dos próprios inscritos) e refaz o retrato de comparação. */
+async function aposLoginPrivado(){
+  syncPrivCursor = {ts:null, id:null};
+  try{ await syncPuxarPrivado(); }catch(e){ privTratarErroDeSessao(e); }
+  syncAtualizarRetratoPosPull();
+  renderAll();
+  hydrateImageCacheInscritos().then(qtd=>{ if(qtd>0) renderAll(); }).catch(()=>{}); // fotos de inscrito só são baixadas depois do login
+}
+async function concluirLoginAdmin(sessao, senha, info){
+  // Com 2FA ativa nada de autenticação fica guardado entre recargas da página (pedido
+  // explícito): recarregar sempre exige senha + código de novo.
+  privSalvarSessao(sessao, !info.totp);
+  isAdmin = true;
+  adminSenhaEmMemoria = senha;
+  closeLoginModal();
+  await aposLoginPrivado();
+  if(info.algo !== 'pbkdf2'){ await definirSenhaAdmin(senha); markDirty(); } // hash ainda no formato legado: troca silenciosamente pelo PBKDF2
+  registrarOperacao('login_admin', `Login de administrador${sessao.backup_usado?' (com código de backup)':''}`);
+  renderAll();
+}
 async function attemptLogin(){
   const val = document.getElementById('loginPassword').value;
-  if(await verificarSenhaAdmin(val)){
-    if(STATE.adminTotpEnabled){
-      // Senha certa, mas ainda falta a segunda etapa -- NÃO libera isAdmin ainda.
-      _loginSenhaConfirmadaAguardandoTotp = val;
-      document.getElementById('loginModalAdminMode').style.display='none';
-      document.getElementById('loginModalTotpMode').style.display='';
-      setTimeout(()=> document.getElementById('loginTotpCodigo').focus(), 50);
-      return;
-    }
-    isAdmin = true;
-    adminSenhaEmMemoria = val;
-    try{ sessionStorage.setItem(ADMIN_SESSION_KEY,'1'); }catch(e){}
-    registrarOperacao('login_admin', 'Login de administrador');
-    closeLoginModal();
-    renderAll();
-    hydrateImageCacheInscritos().then(qtd=>{ if(qtd>0) renderAll(); }).catch(()=>{}); // fotos de inscrito só são baixadas depois do login
-  } else {
-    document.getElementById('loginError').style.display='block';
+  if(!val) return;
+  document.getElementById('loginError').style.display = 'none';
+  let info;
+  try{ info = await rpc('admin_info'); }catch(e){ mostrarErroLogin('loginError', e); return; }
+  if(!info){
+    const el = document.getElementById('loginError');
+    el.textContent = 'A senha de administrador ainda não está configurada no servidor (falta rodar o script SQL de migração).';
+    el.style.display = 'block';
+    return;
   }
+  const k = await calcularVerificador(val, info);
+  if(info.totp){
+    // Mesmo com senha errada segue pra etapa do código: o servidor só confere as duas
+    // juntas, e assim a tela não revela se a senha estava certa.
+    _loginSenhaConfirmadaAguardandoTotp = val; _loginVerificadorPendente = k; _loginInfoPendente = info;
+    document.getElementById('loginTotpError').style.display = 'none';
+    document.getElementById('loginTotpCodigo').value = '';
+    document.getElementById('loginModalAdminMode').style.display='none';
+    document.getElementById('loginModalTotpMode').style.display='';
+    setTimeout(()=> document.getElementById('loginTotpCodigo').focus(), 50);
+    return;
+  }
+  try{
+    const sessao = await rpcLogin('admin_login', {p_k: k});
+    await concluirLoginAdmin(sessao, val, info);
+  }catch(e){ mostrarErroLogin('loginError', e); }
 }
-/* Segunda etapa do login (só chamada quando adminTotpEnabled=true, depois da senha já
-   confirmada em attemptLogin) -- aceita tanto um código de 6 dígitos do aplicativo
-   autenticador quanto um código de backup de uso único (ver verificarCodigoBackupTotp),
-   sem precisar que a pessoa diga qual dos dois está digitando. */
+/* Segunda etapa do login (só quando a verificação em duas etapas está ativa) -- aceita
+   tanto o código de 6 dígitos do aplicativo autenticador quanto um código de backup de uso
+   único, sem precisar que a pessoa diga qual dos dois está digitando. */
 async function attemptLoginTotp(){
-  const codigo = document.getElementById('loginTotpCodigo').value;
-  const senhaConfirmada = _loginSenhaConfirmadaAguardandoTotp;
-  if(!senhaConfirmada) return; // sessão de login perdida (ex.: recarregou a página no meio) -- não deveria acontecer, mas por garantia
-  const okTotp = await verificarCodigoTotp(STATE.adminTotpSecret, codigo);
-  const okBackup = !okTotp && await verificarCodigoBackupTotp(codigo);
-  if(okTotp || okBackup){
-    isAdmin = true;
-    adminSenhaEmMemoria = senhaConfirmada;
-    _loginSenhaConfirmadaAguardandoTotp = null;
-    // Não grava em sessionStorage aqui de propósito -- com a verificação em duas etapas
-    // ativa, nada de autenticação fica guardado entre uma recarga de página e outra
-    // (ver restoreAdminSession()); recarregar a página sempre exige senha + código de
-    // novo, mesmo dentro da mesma aba.
-    if(okBackup) markDirty(); // um código de backup foi consumido -- precisa salvar essa mudança
-    registrarOperacao('login_admin', `Login de administrador${okBackup?' (com código de backup)':''}`);
-    closeLoginModal();
-    renderAll();
-    hydrateImageCacheInscritos().then(qtd=>{ if(qtd>0) renderAll(); }).catch(()=>{});
-  } else {
-    document.getElementById('loginTotpError').style.display='block';
+  const entrada = document.getElementById('loginTotpCodigo').value;
+  const senha = _loginSenhaConfirmadaAguardandoTotp, k = _loginVerificadorPendente, info = _loginInfoPendente;
+  if(!senha || !k || !info) return; // sessão de login perdida (ex.: recarregou a página no meio)
+  const numerico = entrada.replace(/\s/g,'');
+  let totp = null, backups = null;
+  if(/^\d{6}$/.test(numerico)) totp = numerico;
+  else{
+    const norm = entrada.trim().toUpperCase().replace(/\s/g,'');
+    backups = norm ? await Promise.all((info.backup||[]).map(b=> calcularVerificador(norm, b))) : [];
   }
+  try{
+    const sessao = await rpcLogin('admin_login', {p_k: k, p_totp: totp, p_backup: backups});
+    _loginSenhaConfirmadaAguardandoTotp = null; _loginVerificadorPendente = null; _loginInfoPendente = null;
+    await concluirLoginAdmin(sessao, senha, info);
+  }catch(e){ mostrarErroLogin('loginTotpError', e); }
 }
-/* Acesso restrito de uma Equipe: compara o HASH do código digitado (não o texto puro —
-   ver correção de segurança em gerarCodigoAcessoEquipe) com o hash salvo em cada Equipe.
-   Precisa checar equipe por equipe (cada uma tem seu próprio salt), então é assíncrona.
-   Não diferencia maiúscula/minúscula (mesma convenção usada ao gerar/mostrar o código).
-   Encontrando, entra no modo restrito — ver accessoEquipeId e renderAcessoEquipeView()
-   — sem nunca setar isAdmin, então nenhum botão/aba de administrador fica disponível
-   nesse modo. */
+/* Acesso restrito de uma Equipe: o navegador calcula o verificador do código digitado
+   contra o sal público de cada Equipe e o servidor diz se algum bate (ele nunca devolve os
+   hashes). Não diferencia maiúscula/minúscula. Entrando, vale o modo restrito -- ver
+   accessoEquipeId e renderAcessoEquipeView() -- sem nunca setar isAdmin. */
 async function attemptLoginCodigoEquipe(){
   const val = document.getElementById('loginCodigoEquipe').value.trim().toUpperCase();
-  let teamEncontradoId = null;
-  if(val){
-    for(const team of STATE.teams){
-      if(!team.codigoAcessoHash || !team.codigoAcessoSalt) continue;
-      const resultado = await verificarSegredoComHash(val, {
-        hash: team.codigoAcessoHash, salt: team.codigoAcessoSalt,
-        algo: team.codigoAcessoAlgo, iter: team.codigoAcessoIter
-      });
-      if(resultado.ok){
-        teamEncontradoId = team.id;
-        if(resultado.upgrade){
-          // Código certo, mas hash ainda no formato legado -- busca a Equipe de novo por
-          // ID (nunca escreve na referência `team` capturada antes do await acima, ver
-          // regra 1 do PROJETO.md) e só aplica o upgrade se ainda for o MESMO hash de
-          // quando a verificação rodou (evita pisar numa mudança concorrente, ex.: um
-          // código novo gerado nesse meio-tempo).
-          const teamAtual = STATE.teams.find(t=> t.id===team.id);
-          if(teamAtual && teamAtual.codigoAcessoHash===team.codigoAcessoHash){
-            teamAtual.codigoAcessoHash = resultado.upgrade.hash;
-            teamAtual.codigoAcessoSalt = resultado.upgrade.salt;
-            teamAtual.codigoAcessoAlgo = resultado.upgrade.algo;
-            teamAtual.codigoAcessoIter = resultado.upgrade.iter;
-            markDirty();
-          }
-        }
-        break;
-      }
-    }
-  }
-  if(teamEncontradoId){
-    accessoEquipeId = teamEncontradoId;
-    try{ sessionStorage.setItem(TEAM_ACCESS_SESSION_KEY, teamEncontradoId); }catch(e){}
+  if(!val) return;
+  document.getElementById('loginCodigoEquipeError').style.display = 'none';
+  try{
+    const lista = (await rpc('equipes_auth_info')) || [];
+    const candidatos = await Promise.all(lista.map(async t=>({team_id: t.id, k: await calcularVerificador(val, t)})));
+    const sessao = await rpcLogin('equipe_login', {p_candidatos: candidatos});
+    privSalvarSessao(sessao, true);
+    accessoEquipeId = sessao.team_id;
     closeLoginModal();
-    renderAll();
-    hydrateImageCacheInscritos().then(qtd=>{ if(qtd>0) renderAll(); }).catch(()=>{});
-  } else {
-    document.getElementById('loginCodigoEquipeError').style.display='block';
+    await aposLoginPrivado();
+  }catch(e){ mostrarErroLogin('loginCodigoEquipeError', e); }
+}
+/* Sair: salva o que estiver pendente, encerra a sessão no servidor e RECARREGA a página --
+   assim nenhum dado privado (saúde, códigos...) fica na memória depois do logout. */
+async function encerrarSessaoPrivada(){
+  if(privToken){
+    const ok = await saveState();
+    if(!ok){ showAlert('Não consegui salvar suas alterações agora. Confira a internet e tente sair de novo.'); return false; }
   }
-}
-function doLogout(){
-  isAdmin = false;
+  const t = privToken;
   adminSenhaEmMemoria = null;
-  activeTab = 'painel';
-  try{ sessionStorage.removeItem(ADMIN_SESSION_KEY); }catch(e){}
-  renderAll();
+  isAdmin = false; accessoEquipeId = null;
+  privLimparSessao();
+  try{ if(t) await Promise.race([rpc('sessao_encerrar', {p_token: t}), new Promise(r=> setTimeout(r, 1500))]); }catch(e){}
+  recarregarPagina();
+  return true;
 }
-function doLogoutAcessoEquipe(){
-  accessoEquipeId = null;
-  aeEditandoId = null;
-  try{ sessionStorage.removeItem(TEAM_ACCESS_SESSION_KEY); }catch(e){}
-  renderAll();
-}
+function doLogout(){ activeTab = 'painel'; encerrarSessaoPrivada(); }
+function doLogoutAcessoEquipe(){ aeEditandoId = null; encerrarSessaoPrivada(); }
 function updateAdminButton(){
   const btn = document.getElementById('btnAdmin');
   if(!btn) return;
@@ -3538,8 +3672,9 @@ async function confirmChangePassword(){
   await definirSenhaAdmin(nova1);
   adminSenhaEmMemoria = nova1;
   markDirty();
-  msg.style.color = 'var(--green)';
-  msg.textContent = 'Senha alterada com sucesso! Use a nova senha no próximo login. Clique em "💾 Salvar" para gravar essa alteração.';
+  const salvou = await saveState();
+  msg.style.color = salvou ? 'var(--green)' : 'var(--crimson)';
+  msg.textContent = salvou ? 'Senha alterada com sucesso! Use a nova senha no próximo login.' : 'A senha foi alterada nesta aba, mas NÃO consegui gravar no servidor (sem internet?). Não feche a aba: o app tenta de novo sozinho; confira o status "Salvo" no topo.';
   ['cpAtual','cpNova1','cpNova2'].forEach(id=> document.getElementById(id).value='');
 }
 
@@ -3660,6 +3795,7 @@ function renderTotpModalSetup(){
     const msg = document.getElementById('totpConfirmarMsg');
     if(!(await verificarCodigoTotp(_totpSetupSecretPendente, codigo))){ msg.style.display='block'; msg.textContent = 'Código incorreto ou expirado — confira se o relógio do celular está certo, e tente de novo com o código atual.'; return; }
     STATE.adminTotpEnabled = true;
+    try{ sessionStorage.removeItem(PRIV_SESSION_KEY); }catch(e){} // com 2FA ativa a sessão nunca é restaurada após recarregar
     STATE.adminTotpSecret = _totpSetupSecretPendente;
     const codigosBackup = gerarCodigosBackupTotp(8);
     const hashes = [];
@@ -3731,7 +3867,7 @@ function salvarAvisoPrivacidade(){
   renderAvisoPrivacidadeConteudo();
   fecharEditarAvisoPrivacidadeModal();
 }
-function enviarSolicitacaoPrivacidade(){
+async function enviarSolicitacaoPrivacidade(){
   const msg = document.getElementById('spMsg');
   const tipo = document.getElementById('spTipo').value;
   const inscritoNome = document.getElementById('spInscritoNome').value.trim();
@@ -3750,8 +3886,9 @@ function enviarSolicitacaoPrivacidade(){
     solicitanteNome, contato, detalhes, criadoEm: new Date().toISOString(), atendida: false,
   });
   markDirty();
+  const enviou = await saveState();
   fecharSolicitarPrivacidadeModal();
-  showAlert('Solicitação registrada. A escola vai analisar e entrar em contato pelo canal informado.');
+  showAlert(enviou ? 'Solicitação registrada. A escola vai analisar e entrar em contato pelo canal informado.' : 'Não consegui enviar a solicitação agora (sem internet?). Ela continua nesta aba e o app tenta de novo sozinho; não feche a página até confirmar.');
 }
 function abrirSolicitacoesPrivacidadeModal(){
   if(!isAdmin) return;
@@ -6062,15 +6199,10 @@ function nextAglutinadorId(){
   return maiorAtual + 1 + Math.floor(Math.random()*1000000);
 }
 /* Salto aleatório (regra 4 do PROJETO.md) -- ver nextInscritoId() pra explicação completa. */
-function nextSolicitacaoPrivacidadeId(){
-  const maiorAtual = STATE.solicitacoesPrivacidade.reduce((m,s)=>Math.max(m,s.id),0);
-  return maiorAtual + 1 + Math.floor(Math.random()*1000000);
-}
+function idUnicoPorTempo(){ return Date.now()*1000 + Math.floor(Math.random()*1000); } // visitantes e Equipes não enxergam a lista inteira (ela é privada), então não dá pra usar "maior id + 1"
+function nextSolicitacaoPrivacidadeId(){ return idUnicoPorTempo(); }
 /* Salto aleatório (regra 4 do PROJETO.md) -- ver nextInscritoId() pra explicação completa. */
-function nextRegistroOperacaoId(){
-  const maiorAtual = STATE.registroOperacoes.reduce((m,r)=>Math.max(m,r.id),0);
-  return maiorAtual + 1 + Math.floor(Math.random()*1000000);
-}
+function nextRegistroOperacaoId(){ return idUnicoPorTempo(); }
 /* Registro de operações de tratamento de dado pessoal (LGPD Art. 37) -- guarda só as
    operações mais relevantes (criar/remover inscrito, exportar backup, login de admin,
    atender solicitação de privacidade), não cada clique. `dispositivo` reaproveita o
@@ -11093,6 +11225,7 @@ function mostrarErroCarregamentoInicial(){
   await loadState();
   syncCarregarConfig();
   atualizarSyncStatusUi();
+  await privRestaurarSessao(); // reconhece uma sessão de admin/Equipe já aberta nesta aba, antes da 1ª sincronização (que já traz os dados privados)
   // Projetos gratuitos do Supabase "hibernam" após um tempo sem uso — a primeiríssima
   // requisição depois disso costuma responder rápido, mas VAZIA (sem erro nenhum,
   // simplesmente sem os dados ainda), enquanto o banco acorda de verdade nos
@@ -11157,9 +11290,6 @@ function mostrarErroCarregamentoInicial(){
   await hydrateImageCacheCriticas();
   if(migrateInlineImagesToCloud()) await saveState();
   if(await migrarCodigosAcessoLegados()) await saveState();
-  await finalizarSenhaAdminSeNecessario();
-  restoreAdminSession();
-  restoreAcessoEquipeSession();
   document.title = STATE.eventName + ' — Painel de Gestão';
   document.getElementById('btnSave').addEventListener('click', ()=>{ if(isAdmin || accessoEquipeId) saveState(); });
   document.getElementById('btnExport').addEventListener('click', ()=>{ if(isAdmin) exportBackup(); });

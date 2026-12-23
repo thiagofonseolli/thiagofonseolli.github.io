@@ -287,3 +287,17 @@ Pergunte ao dono do projeto o que ele quer fazer a seguir, ou, se for
 retomar uma análise, `git log --oneline` mostra o histórico completo de
 mudanças — cada mensagem de commit tem uma explicação detalhada do que foi
 feito, por quê, e como foi testado.
+
+
+## Dados privados e login no servidor (supabase/migracao_privado.sql)
+
+- Senha/2FA de admin, códigos de Equipe, saúde dos inscritos, solicitações LGPD e registro de
+  operações vivem em `jim_privado` (sem leitura pública). O app só os acessa via RPC
+  (`privado_pull`/`privado_push`) com um token de sessão obtido em `admin_login`/`equipe_login`.
+- Tabelas lógicas privadas: `inscrito_saude`, `team_segredos`, `solicitacoesPrivacidade`,
+  `registroOperacoes`, `config:adminAuth`, `config:adminTotp` (ver `SYNC_PRIV_TABELAS` no index.html).
+- Os campos privados são removidos das linhas públicas (`paraFora` em `teams`/`inscritos`) e
+  preservados ao aplicar linhas públicas recebidas (ver `syncColecaoAplicarLinha`).
+- Logout recarrega a página (nenhum dado privado fica na memória). Falha de login NÃO usa
+  `raise exception` no SQL (desfaria o registro da tentativa); devolve `{erro:...}`.
+- O app nunca cria a senha de admin sozinho (isso já sobrescreveu a senha real uma vez).
