@@ -3644,7 +3644,7 @@ function updateAdminButton(){
 }
 function adminDisabled(){ return isAdmin ? '' : 'disabled'; }
 
-/* ===================== CAMPEONATOS E SUPERADMINISTRADOR ===================== */
+/* ===================== CAMPEONATOS E ADMIN GERAL ===================== */
 let superToken = null; // só em memória: recarregar a página exige entrar de novo
 const _campEsc = (t)=> String(t==null?'':t).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function _campUrl(slug){ return slug===CAMPEONATO_PADRAO ? './' : '?c='+encodeURIComponent(slug); }
@@ -3660,9 +3660,9 @@ async function renderCampeonatosModal(msg){
   html += '<div style="display:flex; flex-direction:column; gap:6px; margin-bottom:14px;">' + publicos.map(c=>
     `<a href="${_campUrl(c.slug)}" class="btn ${c.slug===CAMPEONATO?'':'secondary'}" style="text-decoration:none; text-align:left;">${_campEsc(c.nome)}${c.status==='arquivado'?' <span class="hint">(arquivado)</span>':''}${c.slug===CAMPEONATO?' ✓':''}</a>`).join('') + '</div>';
   if(!superToken){
-    html += `<details><summary class="hint" style="cursor:pointer;">Superadministrador</summary>
-      <div class="field" style="margin:10px 0;"><label class="f-label">Senha do superadministrador</label><input type="password" id="superSenha" style="width:100%;"></div>
-      <div class="field" style="margin-bottom:10px;"><label class="f-label">Código de 6 dígitos (só se o 2FA do superadministrador estiver ativo)</label><input type="text" id="superTotp" maxlength="6" inputmode="numeric" style="width:100%;"></div>
+    html += `<details><summary class="hint" style="cursor:pointer;">Admin Geral</summary>
+      <div class="field" style="margin:10px 0;"><label class="f-label">Senha do Admin Geral</label><input type="password" id="superSenha" style="width:100%;"></div>
+      <div class="field" style="margin-bottom:10px;"><label class="f-label">Código de 6 dígitos (só se o 2FA do Admin Geral estiver ativo)</label><input type="text" id="superTotp" maxlength="6" inputmode="numeric" style="width:100%;"></div>
       <button class="btn" id="superEntrarBtn">Entrar</button></details>`;
     body.innerHTML = html;
     document.getElementById('superEntrarBtn').addEventListener('click', superEntrar);
@@ -3670,8 +3670,8 @@ async function renderCampeonatosModal(msg){
   }
   let todos = [];
   try{ todos = (await rpc('super_listar', {p_token: superToken})) || []; }
-  catch(e){ superToken = null; return renderCampeonatosModal('Sessão de superadministrador expirou. Entre de novo.'); }
-  html += '<h3 style="color:var(--navy); margin:6px 0;">Gerenciar (superadministrador)</h3>';
+  catch(e){ superToken = null; return renderCampeonatosModal('Sessão de Admin Geral expirou. Entre de novo.'); }
+  html += '<h3 style="color:var(--navy); margin:6px 0;">Gerenciar (Admin Geral)</h3>';
   html += '<table><thead><tr><th>Campeonato</th><th>Endereço</th><th>Situação</th><th></th></tr></thead><tbody>' + todos.map(c=>
     `<tr data-slug="${_campEsc(c.slug)}"><td>${_campEsc(c.nome)}</td><td class="mono">${c.slug==='jim2026'?'(padrão)':'?c='+_campEsc(c.slug)}</td>
      <td>${c.status==='arquivado'?'📦 arquivado':'ativo'} · ${c.publico?'público':'oculto'}</td>
@@ -3683,7 +3683,7 @@ async function renderCampeonatosModal(msg){
   html += `<div id="superAcao" style="margin-top:12px;"></div>
     <div class="row" style="margin-top:12px;"><button class="btn" id="superNovoBtn">➕ Novo campeonato</button>
       <button class="btn secondary" id="superMinhaSenhaBtn">Trocar minha senha</button>
-      <button class="btn secondary" id="superSairBtn">Sair do superadmin</button></div>`;
+      <button class="btn secondary" id="superSairBtn">Sair do Admin Geral</button></div>`;
   body.innerHTML = html;
   const porSlug = (btn)=> btn.closest('tr').dataset.slug;
   body.querySelectorAll('.superAbrir').forEach(b=> b.addEventListener('click', async ()=>{
@@ -3735,19 +3735,19 @@ async function renderCampeonatosModal(msg){
     });
   });
   document.getElementById('superMinhaSenhaBtn').addEventListener('click', ()=>{
-    document.getElementById('superAcao').innerHTML = `<div class="card"><b>Trocar a senha do superadministrador</b>
+    document.getElementById('superAcao').innerHTML = `<div class="card"><b>Trocar a senha do Admin Geral</b>
       <div class="field" style="margin:8px 0;"><label class="f-label">Senha atual</label><input type="password" id="superSenhaAtual" style="width:100%;"></div>
       <div class="field" style="margin:8px 0;"><label class="f-label">Nova senha (mín. 12 caracteres)</label><input type="password" id="superSenhaNova" style="width:100%;"></div>
       <div class="modal-actions"><button class="btn" id="superSenhaTrocarOk">Trocar</button></div></div>`;
     document.getElementById('superSenhaTrocarOk').addEventListener('click', async ()=>{
       const atual = document.getElementById('superSenhaAtual').value, nova = document.getElementById('superSenhaNova').value;
-      if(nova.length < 12) return renderCampeonatosModal('A senha do superadministrador precisa ter pelo menos 12 caracteres.');
+      if(nova.length < 12) return renderCampeonatosModal('A senha do Admin Geral precisa ter pelo menos 12 caracteres.');
       try{
         const info = await rpc('admin_info', {p_campeonato: '_super'});
         const kAtual = await calcularVerificador(atual, info);
         const h = await gerarHashSegredo(nova);
         const ok = await rpc('super_trocar_senha', {p_token: superToken, p_k_atual: kAtual, p_salt: h.salt, p_algo: h.algo, p_iter: h.iter, p_hash: h.hash});
-        renderCampeonatosModal(ok===true ? 'Senha do superadministrador alterada.' : 'Senha atual incorreta.');
+        renderCampeonatosModal(ok===true ? 'Senha do Admin Geral alterada.' : 'Senha atual incorreta.');
       }catch(e){ renderCampeonatosModal('Erro: '+erroDoServidor(e)); }
     });
   });
@@ -3762,7 +3762,7 @@ async function superEntrar(){
   if(!senha) return;
   try{
     const info = await rpc('admin_info', {p_campeonato: '_super'});
-    if(!info) return renderCampeonatosModal('Superadministrador não configurado no servidor.');
+    if(!info) return renderCampeonatosModal('Admin Geral não configurado no servidor.');
     const k = await calcularVerificador(senha, info);
     const sessao = await rpcLogin('super_login', {p_k: k, p_totp: cod || null, p_backup: null});
     superToken = sessao.token;
